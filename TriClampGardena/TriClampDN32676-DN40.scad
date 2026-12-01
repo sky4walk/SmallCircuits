@@ -9,7 +9,7 @@
 // 10: AG3/4
 // 11: Gardena IG 3/4
 // 12: AG 1/2
-type = 12;
+type = 7;
 draft = false;
 
 use <threadlib.scad>;
