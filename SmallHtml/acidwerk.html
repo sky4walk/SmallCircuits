@@ -169,6 +169,9 @@ footer a{color:var(--siebdruck)}
 #midiLed.an{background:var(--b2);box-shadow:0 0 8px var(--b2);transition:none}
 #midiLetzt{font-family:var(--f-mono);background:var(--lcd);color:var(--lcdtext);padding:4px 8px;border-radius:3px;font-size:13px;min-width:200px;white-space:pre;box-shadow:inset 0 1px 4px #000a;letter-spacing:0;text-transform:none}
 .midihilfe{margin:0;color:var(--grau);font-size:12px}
+.seqzeile{margin-top:8px;padding-top:8px;border-top:1px solid var(--rille)}
+.seqzeile a{color:var(--lcdtext);font-size:12px}
+#seqStat{font-size:12px;color:var(--grau)} #seqStat.an{color:var(--b2)}
 .led.cursor{background:var(--siebdruck);box-shadow:0 0 0 2px var(--siebdruck)}
 @media (prefers-reduced-motion:reduce){.pat.wartend{animation:none;outline:2px dashed var(--siebdruck)}}
 </style>
@@ -224,6 +227,16 @@ footer a{color:var(--siebdruck)}
       <button class="knopf" id="mZurueck" disabled title="Step-Eingabe: Cursor einen Schritt zurück">← Schritt</button>
     </div>
     <p class="midihilfe" id="mBelegung"></p>
+    <div class="midizeile seqzeile" aria-label="Sequencer im Browser">
+      <label class="kasten" title="Spuren aus sequencer.html mit Ausgabe &bdquo;&rarr; Browser&ldquo; spielen die Ger&auml;te &ndash; Kanal je Ger&auml;t w&auml;hlen. Basslines: echte Tonh&ouml;he, &Uuml;berlappung = Slide, ab &bdquo;Akzent ab&ldquo; = Akzent; Rhythmusmaschinen: General-MIDI-Drumnoten"><input type="checkbox" id="seqIn" checked> Sequencer-Noten</label>
+      <div class="feld"><span class="lbl">AB-1</span><select id="seqK0" aria-label="Sequencer-Kanal AB-1"></select></div>
+      <div class="feld"><span class="lbl">AB-2</span><select id="seqK1" aria-label="Sequencer-Kanal AB-2"></select></div>
+      <div class="feld"><span class="lbl">RZ-8</span><select id="seqK2" aria-label="Sequencer-Kanal RZ-8"></select></div>
+      <div class="feld"><span class="lbl">RZ-9</span><select id="seqK3" aria-label="Sequencer-Kanal RZ-9"></select></div>
+      <label class="kasten" title="Patterns bzw. Song laufen im Takt des Sequencers mit (dort &bdquo;Takt senden&ldquo; an): Start, Stopp und Tempo kommen vom Lied"><input type="checkbox" id="seqSync" checked> Takt folgen</label>
+      <span id="seqStat"></span>
+      <a href="https://sky4walk.github.io/itzwieseltal/SmallHtml/sequencer.html" target="sequencer" rel="noopener">Sequencer &ouml;ffnen</a>
+    </div>
   </section>
 
   <div id="geraete" class="rack"></div>
@@ -275,6 +288,7 @@ class AcidStimme extends AudioWorkletProcessor{
       const m=e.data;
       if(m.typ==='p'&&m.t==null){ Object.assign(this.p,m.p); return }
       if(m.typ==='stop'){ this.q.length=0; this.gate=false; this.ampZ=0; return }
+      if(m.typ==='storno'){ this.q=this.q.filter(x=>x.id!==m.id); return }   // vorausgeplante Freigabe zurückziehen
       let i=this.q.length; while(i>0&&this.q[i-1].t>m.t) i--; this.q.splice(i,0,m);
     };
   }
@@ -456,7 +470,7 @@ let S=demoZustand();
 const R=GERAETE.map(()=>({zaehler:0,wartend:null,letzter:null,ledAlt:-1,regler:{}}));
 let ctx=null, masterBus, komp, masterGain, analyser, echoIn, echoDelay, echoTon, echoFb, RAUSCH;
 let KURVE909;
-let laeuft=false, intervall=null, gs=0, naechste=0, visQ=[], ende=false;
+let laeuft=false, intervall=null, gs=0, naechste=0, visQ=[], ende=false, audioBereit=false;
 const schrittDauer=()=>60/S.bpm/4;
 
 function kurve(d,k0){
@@ -503,6 +517,7 @@ async function initAudio(){
     wendeMixAn(i);
   });
   wendeFxAn();
+  audioBereit=true;
   requestAnimationFrame(bild);
   return true;
 }
@@ -1416,8 +1431,8 @@ function tasteAus(p){
 }
 
 /* ---- Pads → Rhythmusmaschine ---- */
-function padInstrument(kit,p){
-  let key=MIDI.beleg==='acid'?PAD_ACID[kit][p-36]:PAD_GM[p];
+function padInstrument(kit,p,beleg=MIDI.beleg){
+  let key=beleg==='acid'?PAD_ACID[kit][p-36]:PAD_GM[p];
   if(!key) return -1;
   let ri=KIT[kit].findIndex(([k])=>k===key);
   if(ri<0&&ERSATZ[key]) ri=KIT[kit].findIndex(([k])=>k===ERSATZ[key]);
@@ -1505,4 +1520,134 @@ $('#mZurueck').addEventListener('click',stepZurueck);
 zeigeBelegung();
 
 baueAlles();
+
+/* ---------- Sequencer im Browser ---------- */
+/* ---------- Kopplung an sequencer.html (BroadcastChannel „smallcircuits-midi“) ----------
+   Gleiche Herkunft (sky4walk.github.io) genügt, kein Treiber, kein virtuelles Kabel. Der Sequencer schickt
+   · rohe MIDI-Bytes mit Soll-Zeit {d:[…], at:ms seit 1970} – von Spuren mit Ausgabe „→ Browser“
+   · einen Takt je Sechzehntel {clk:n, at, dur} – n = Takt × 16 + Sechzehntel, jedes Pattern startet auf der Eins
+   · {clkStop:1} beim Anhalten, {flush:1} zum Verstummen, {ping:1} als Rundruf.
+   Diese Seite meldet sich mit {hello:id, audio:bereit}. Alle Zeiten werden in Audiozeit umgerechnet und
+   vorausgeplant – das klappt auch, wenn einer der beiden Tabs im Hintergrund liegt. */
+function seqKopplung(id,h){
+  const L={bc:null,seen:0,clk:0,last:null,slave:false,halt:false,LAT:.03};
+  const el=x=>document.getElementById(x);
+  const bereit=()=>{ const c=h.ctx(); return !!(c&&c.state==='running'&&h.ok()) };
+  const zuAudio=at=>{ const c=h.ctx(); return c.currentTime+Math.max(0,(at-(performance.timeOrigin+performance.now()))/1000)+L.LAT };
+  const hallo=()=>{ if(L.bc) L.bc.postMessage({hello:id,audio:bereit()}) };
+  function zeige(){
+    const s=el('seqStat'); if(!s) return;
+    if(!L.bc){ s.textContent='Dieser Browser kennt keinen BroadcastChannel.'; return }
+    const teile=[], alter=L.seen?(Date.now()-L.seen)/1000:-1;
+    if(L.slave) teile.push('● läuft im Takt des Sequencers');
+    else if(L.halt) teile.push('Takt angehalten – im Sequencer Stopp/Start');
+    if(el('seqIn').checked&&alter>=0) teile.push(alter<3?'● Noten vom Sequencer':'Noten zuletzt vor '+Math.round(alter)+' s');
+    if(!teile.length) teile.push('wartet auf sequencer.html');
+    if(!bereit()) teile.push('hier einmal klicken, damit der Ton angeht');
+    s.textContent=teile.join(' · ');
+    s.classList.toggle('an',L.slave||(alter>=0&&alter<3));
+  }
+  function stopp(){ if(L.slave){ L.slave=false; h.stop() } L.last=null; zeige() }
+  L.stopp=stopp;
+  if(!('BroadcastChannel' in window)){ zeige(); return L }
+  L.bc=new BroadcastChannel('smallcircuits-midi');
+  L.bc.onmessage=e=>{
+    const m=e.data||{};
+    if(m.ping){ hallo(); return }
+    if(m.hello) return;
+    if(m.clkStop){ L.halt=false; stopp(); return }
+    if(m.clk!=null){
+      if(!el('seqSync').checked) return;
+      h.wecke();
+      if(!h.ctx()||!h.ok()) return;
+      L.clk=Date.now();
+      if(L.slave&&!h.running()){ L.slave=false; L.halt=true; zeige() }   // hier von Hand angehalten
+      if(L.halt) return;
+      const sprung=L.last==null||m.clk!==L.last+1; L.last=m.clk;
+      if(!L.slave){ L.slave=true; h.start(); zeige() }
+      h.clock(m.clk,zuAudio(m.at),m.dur,sprung);
+      return;
+    }
+    if(!el('seqIn').checked) return;
+    if(m.flush){ if(h.ctx()&&h.ok()) h.flush(); return }
+    if(!m.d||!m.d.length) return;
+    h.wecke(); if(!h.ctx()||!h.ok()) return;
+    const neu=!L.seen; L.seen=Date.now(); if(neu) zeige();
+    const d=m.d, st=d[0]&0xF0, ch=d[0]&15, t=typeof m.at==='number'?zuAudio(m.at):h.ctx().currentTime;
+    if(st===0x90&&d[2]>0) h.an(ch,d[1],d[2],t);
+    else if(st===0x80||st===0x90) h.aus(ch,d[1],t);
+    else if(st===0xB0){ if(d[1]===120||d[1]===123) h.flush(ch); else if(h.cc) h.cc(ch,d[1],d[2],t) }
+  };
+  hallo(); zeige();
+  setInterval(()=>{ hallo(); if(L.slave&&Date.now()-L.clk>4000) stopp(); zeige() },1000);
+  el('seqIn').addEventListener('change',()=>{ if(!el('seqIn').checked&&h.ctx()&&h.ok()) h.flush(); zeige() });
+  el('seqSync').addEventListener('change',()=>{ if(!el('seqSync').checked) stopp(); L.halt=false; zeige() });
+  // Browser geben Ton erst nach einer Bedienung im Tab frei
+  const frei=()=>{ h.wecke(); const c=h.ctx(); if(c&&c.state!=='running') c.resume().then(()=>{ hallo(); zeige() },()=>{}); setTimeout(()=>{ hallo(); zeige() },300) };
+  document.addEventListener('pointerdown',frei); document.addEventListener('keydown',frei);
+  return L;
+}
+const SEQ_KANAELE=(std,ohneAus)=>(ohneAus?'':'<option value="-2">aus</option>')+'<option value="-1">Omni</option>'+
+  Array.from({length:16},(_,i)=>`<option value="${i}"${i===std?' selected':''}>${i+1}</option>`).join('');
+const kanalPasst=(sel,ch)=>{ const v=+document.getElementById(sel).value; return v===-1||v===ch };
+
+/* Basslines aus dem Sequencer: Noten kommen mit Soll-Zeit und weit vorausgeplant. Der Haltezustand
+   wird deshalb über Zeitintervalle bestimmt; eine schon eingeplante Freigabe, die eine überlappende
+   (gleitende) Note abwürgen würde, wird im Klangerzeuger storniert. */
+const seqNoten=GERAETE.map(()=>[]);
+let seqId=0;
+const seqKlingt=(L,t,ohne)=>L.filter(n=>n!==ohne&&n.an<=t&&n.aus>t);
+function seqBassAn(i,p,v,t){
+  const node=liveStimme(i), L=seqNoten[i];
+  for(let k=L.length-1;k>=0;k--) if(L[k].aus<ctx.currentTime-1) L.splice(k,1);
+  const klingt=seqKlingt(L,t);
+  for(const n of klingt) if(n.id){ node.port.postMessage({typ:'storno',id:n.id}); n.id=0 }
+  L.push({p,an:t,aus:Infinity,id:0});
+  const a=v>=MIDI.akz;
+  node.port.postMessage({typ:'an',t,f:hz(p),a,gleit:klingt.length>0});
+  setTimeout(()=>midiZeige(`${GERAETE[i].kurz} ${notenName(p).padEnd(4)}v${String(v).padStart(3)}${a?' A':''}${klingt.length?' ⁀':''} · Seq`),Math.max(0,(t-ctx.currentTime)*1000));
+}
+function seqBassAus(i,p,t){
+  const node=R[i].liveNode, L=seqNoten[i];
+  const n=L.find(x=>x.p===p&&x.aus===Infinity&&x.an<=t); if(!n||!node) return;
+  n.aus=t;
+  if(L.some(x=>x!==n&&x.an>n.an&&x.an<=t)) return;             // eine spätere Note hat übernommen
+  const rest=seqKlingt(L,t,n);
+  if(rest.length){
+    const r=rest.reduce((a,b)=>b.an>a.an?b:a);
+    node.port.postMessage({typ:'an',t,f:hz(r.p),a:false,gleit:true});
+    if(r.aus!==Infinity){ r.id=++seqId; node.port.postMessage({typ:'aus',t:r.aus,id:r.id}) }
+    return;
+  }
+  n.id=++seqId; node.port.postMessage({typ:'aus',t,id:n.id});
+}
+['seqK0','seqK1','seqK2','seqK3'].forEach((id,i)=>{ $('#'+id).innerHTML=SEQ_KANAELE([1,2,9,-2][i]); if(i===3) $('#'+id).value='-2' });
+seqKopplung('acidwerk',{
+  ctx:()=>ctx, ok:()=>audioBereit, wecke(){ if(!ctx) initAudio() }, running:()=>laeuft,
+  start(){
+    if(intervall){ clearInterval(intervall); intervall=null }
+    gs=0; ende=false; visQ=[];
+    R.forEach(r=>{ r.zaehler=0; r.letzter=null; r.oh=null });
+    laeuft=true;
+    const b=$('#start'); b.textContent='■ Stopp'; b.classList.add('laeuft');
+  },
+  stop(){ if(laeuft) stoppe() },
+  clock(n,t,dur,sprung){
+    const bpm=Math.round(150/dur)/10;
+    if(Math.abs(bpm-S.bpm)>.05&&bpm>=20&&bpm<=400){ S.bpm=bpm; if(tempoKn) tempoKn.setze(bpm); $('#tempoWert').textContent=bpm.toFixed(1); wendeFxAn() }
+    if(sprung) R.forEach(r=>{ r.zaehler=n; r.letzter=null });
+    gs=n;
+    planeSchritt(n,t+((n%2)?S.shuffle*dur*.6:0));
+  },
+  an(ch,p,v,t){
+    GERAETE.forEach((g,i)=>{
+      if(!kanalPasst('seqK'+i,ch)) return;
+      if(g.typ==='bass'){ seqBassAn(i,p,v,t); return }
+      const ri=padInstrument(g.kit,p,'gm'); if(ri<0) return;
+      spieleDrum(g.kit,KIT[g.kit][ri][0],t,v>=MIDI.akz?1:.35+.45*v/127,S.e[i].params[ri],R[i].eingang,R[i]);
+    });
+  },
+  aus(ch,p,t){ GERAETE.forEach((g,i)=>{ if(g.typ==='bass'&&kanalPasst('seqK'+i,ch)) seqBassAus(i,p,t) }) },
+  flush(){ seqNoten.forEach(L=>L.length=0); R.forEach(r=>{ if(r.liveNode) r.liveNode.port.postMessage({typ:'stop'}) }) }
+});
 </script>

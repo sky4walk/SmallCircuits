@@ -86,6 +86,16 @@ canvas#scope{position:absolute;right:24px;top:0;height:42px;width:110px}
   .steps-outer{grid-template-columns:repeat(8,1fr)}
   .tempo-section{margin-left:0;width:100%}
 }
+
+/* Kopplung an sequencer.html */
+.seqlink{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;margin:10px 0;padding:8px 12px;border-radius:6px;background:#0004;font-size:12px;color:#aaa}
+.seqlink b{letter-spacing:.1em;text-transform:uppercase;font-size:11px}
+.seqlink label{display:inline-flex;align-items:center;gap:5px;cursor:pointer}
+.seqlink select{background:#1a1a1a;color:#eee;border:1px solid #555;border-radius:3px;font-size:12px;padding:2px 4px}
+.seqlink button{background:#1a1a1a;color:#eee;border:1px solid #555;border-radius:3px;font-size:12px;padding:3px 8px;cursor:pointer}
+.seqlink button.an{border-color:#ff6600;color:#ff6600}
+.seqlink a{color:#ff6600}
+#seqStat{opacity:.75} #seqStat.an{opacity:1;color:#6c6}
 </style>
 </head>
 <body>
@@ -157,6 +167,16 @@ canvas#scope{position:absolute;right:24px;top:0;height:42px;width:110px}
       <input type="range" class="tempo-slider" id="tempo-slider" min="60" max="200" value="130" step="1" oninput="setTempo(this.value)">
       <div class="tempo-val" id="tempo-val">130</div>
     </div>
+  </div>
+
+  <div class="seqlink" aria-label="Sequencer und MIDI">
+    <b>Sequencer</b>
+    <label title="Eine Spur aus sequencer.html mit Ausgabe &bdquo;&rarr; Browser&ldquo; spielt die TB-303 (monofon, &uuml;berlappende Noten gleiten, ab Anschlag 100 Akzent)"><input type="checkbox" id="seqIn" checked> Noten empfangen</label>
+    <label title="MIDI-Kanal der Spur im Sequencer">Kanal <select id="seqCh"></select></label>
+    <label title="Das Pattern l&auml;uft im Takt des Sequencers mit (dort &bdquo;Takt senden&ldquo; an): Start, Stopp und Tempo kommen vom Lied"><input type="checkbox" id="seqSync" checked> Takt folgen</label>
+    <span id="seqStat"></span>
+    <a href="https://sky4walk.github.io/itzwieseltal/SmallHtml/sequencer.html" target="sequencer" rel="noopener">Sequencer &ouml;ffnen</a>
+    <button id="btn-midi" title="Web-MIDI-Eingang (Keyboard, z.&nbsp;B. MPK mini) &ndash; spielt die TB-303 auf allen Kan&auml;len au&szlig;er 10">MIDI-Eingang</button>
   </div>
 
   <div class="keyboard-section">
@@ -249,7 +269,7 @@ registerProcessor('ladder-filter',LadderFilter);
 `;
 
 /* --- durchgehende monophone Stimmen (Sequencer + Keyboard) --- */
-let seqVoice=null,kbVoice=null,useLadder=false,audioReady=null;
+let seqVoice=null,kbVoice=null,midiVoice=null,useLadder=false,audioReady=null;
 const kbHeld=new Set();
 const kbFreqs=new Map();
 
@@ -356,6 +376,7 @@ function initAudio(){
 
     seqVoice=makeVoice();
     kbVoice=makeVoice();
+    midiVoice=makeVoice();
     const tag=document.getElementById('engine');
     if(tag)tag.textContent=useLadder?'Ladder-VCF (AudioWorklet, 18 dB/Okt, 4x OS)':'Biquad-Fallback (12 dB/Okt)';
   })();
@@ -867,6 +888,161 @@ initKnobs();
 drawScope();
 window.addEventListener('load',()=>setTimeout(buildKeyboard,50));
 window.addEventListener('resize',buildKeyboard);
+
+/* ---------- MIDI-Noten (Sequencer im Browser und Web-MIDI) ----------
+   Eigene durchgehende Stimme, monofon mit Last-Note-Priority. Die Noten kommen mit Soll-Zeit
+   und teils weit vorausgeplant – deshalb wird der Haltezustand über Zeitintervalle bestimmt,
+   nicht über die Reihenfolge der Nachrichten. Überlappung = Slide, Anschlag ab 100 = Akzent. */
+let midiNoten=[];
+const MIDI_AKZENT=100;
+const midiFreq=p=>440*Math.pow(2,(p-69)/12+params.tune/12);
+const midiKlingt=(t,ohne)=>midiNoten.filter(n=>n!==ohne&&n.an<=t&&n.aus>t);
+function midiAn(p,v,t){
+  const m=midiVoice;if(!m)return;
+  midiNoten=midiNoten.filter(n=>n.aus>audioCtx.currentTime-1);
+  const legato=midiKlingt(t).length>0, acc=v>=MIDI_AKZENT, f=midiFreq(p);
+  midiNoten.push({p,an:t,aus:Infinity});
+  m.osc.frequency.cancelScheduledValues(t);
+  m.vca.gain.cancelScheduledValues(t);
+  if(legato){
+    m.osc.frequency.setTargetAtTime(f,t,SLIDE_TIME/3);
+    m.vca.gain.setTargetAtTime(acc?0.95:0.6,t,0.005);
+  }else{
+    m.osc.frequency.setValueAtTime(f,t);
+    m.cutoff.cancelScheduledValues(t);
+    m.cutoff.setValueAtTime(Math.min(18000,params.cutoff+params.envmod*6000+(acc?params.accent*3500:0)),t);
+    m.cutoff.exponentialRampToValueAtTime(Math.max(30,params.cutoff),t+Math.max(0.02,params.decay*(acc?0.55:1)));
+    m.vca.gain.setValueAtTime(0.0001,t);
+    m.vca.gain.linearRampToValueAtTime(acc?0.95:0.6,t+0.003);
+  }
+  const verz=Math.max(0,(t-audioCtx.currentTime)*1000);
+  setTimeout(()=>{ if(!running){ document.getElementById('dtext').textContent=NOTES_ALL[p%12]+(Math.floor(p/12)-1)+(acc?' ACC':'') } document.getElementById('led').classList.add('on') },verz);
+}
+function midiAus(p,t){
+  const m=midiVoice;if(!m)return;
+  const n=midiNoten.find(x=>x.p===p&&x.aus===Infinity&&x.an<=t);if(!n)return;
+  n.aus=t;
+  if(midiNoten.some(x=>x!==n&&x.an>n.an&&x.an<=t))return;   // eine spätere Note hat schon übernommen
+  const rest=midiKlingt(t,n);
+  if(rest.length){ const r=rest.reduce((a,b)=>b.an>a.an?b:a); m.osc.frequency.setTargetAtTime(midiFreq(r.p),t,SLIDE_TIME/3); return }
+  m.vca.gain.setTargetAtTime(0.0001,t,0.01);
+  setTimeout(()=>{ if(!midiKlingt(audioCtx.currentTime).length) document.getElementById('led').classList.remove('on') },Math.max(0,(t-audioCtx.currentTime)*1000)+20);
+}
+function midiStille(){
+  midiNoten=[];
+  if(midiVoice) silence(midiVoice);
+  document.getElementById('led').classList.remove('on');
+}
+
+/* ---------- Sequencer im Browser ---------- */
+/* ---------- Kopplung an sequencer.html (BroadcastChannel „smallcircuits-midi“) ----------
+   Gleiche Herkunft (sky4walk.github.io) genügt, kein Treiber, kein virtuelles Kabel. Der Sequencer schickt
+   · rohe MIDI-Bytes mit Soll-Zeit {d:[…], at:ms seit 1970} – von Spuren mit Ausgabe „→ Browser“
+   · einen Takt je Sechzehntel {clk:n, at, dur} – n = Takt × 16 + Sechzehntel, jedes Pattern startet auf der Eins
+   · {clkStop:1} beim Anhalten, {flush:1} zum Verstummen, {ping:1} als Rundruf.
+   Diese Seite meldet sich mit {hello:id, audio:bereit}. Alle Zeiten werden in Audiozeit umgerechnet und
+   vorausgeplant – das klappt auch, wenn einer der beiden Tabs im Hintergrund liegt. */
+function seqKopplung(id,h){
+  const L={bc:null,seen:0,clk:0,last:null,slave:false,halt:false,LAT:.03};
+  const el=x=>document.getElementById(x);
+  const bereit=()=>{ const c=h.ctx(); return !!(c&&c.state==='running'&&h.ok()) };
+  const zuAudio=at=>{ const c=h.ctx(); return c.currentTime+Math.max(0,(at-(performance.timeOrigin+performance.now()))/1000)+L.LAT };
+  const hallo=()=>{ if(L.bc) L.bc.postMessage({hello:id,audio:bereit()}) };
+  function zeige(){
+    const s=el('seqStat'); if(!s) return;
+    if(!L.bc){ s.textContent='Dieser Browser kennt keinen BroadcastChannel.'; return }
+    const teile=[], alter=L.seen?(Date.now()-L.seen)/1000:-1;
+    if(L.slave) teile.push('● läuft im Takt des Sequencers');
+    else if(L.halt) teile.push('Takt angehalten – im Sequencer Stopp/Start');
+    if(el('seqIn').checked&&alter>=0) teile.push(alter<3?'● Noten vom Sequencer':'Noten zuletzt vor '+Math.round(alter)+' s');
+    if(!teile.length) teile.push('wartet auf sequencer.html');
+    if(!bereit()) teile.push('hier einmal klicken, damit der Ton angeht');
+    s.textContent=teile.join(' · ');
+    s.classList.toggle('an',L.slave||(alter>=0&&alter<3));
+  }
+  function stopp(){ if(L.slave){ L.slave=false; h.stop() } L.last=null; zeige() }
+  L.stopp=stopp;
+  if(!('BroadcastChannel' in window)){ zeige(); return L }
+  L.bc=new BroadcastChannel('smallcircuits-midi');
+  L.bc.onmessage=e=>{
+    const m=e.data||{};
+    if(m.ping){ hallo(); return }
+    if(m.hello) return;
+    if(m.clkStop){ L.halt=false; stopp(); return }
+    if(m.clk!=null){
+      if(!el('seqSync').checked) return;
+      h.wecke();
+      if(!h.ctx()||!h.ok()) return;
+      L.clk=Date.now();
+      if(L.slave&&!h.running()){ L.slave=false; L.halt=true; zeige() }   // hier von Hand angehalten
+      if(L.halt) return;
+      const sprung=L.last==null||m.clk!==L.last+1; L.last=m.clk;
+      if(!L.slave){ L.slave=true; h.start(); zeige() }
+      h.clock(m.clk,zuAudio(m.at),m.dur,sprung);
+      return;
+    }
+    if(!el('seqIn').checked) return;
+    if(m.flush){ if(h.ctx()&&h.ok()) h.flush(); return }
+    if(!m.d||!m.d.length) return;
+    h.wecke(); if(!h.ctx()||!h.ok()) return;
+    const neu=!L.seen; L.seen=Date.now(); if(neu) zeige();
+    const d=m.d, st=d[0]&0xF0, ch=d[0]&15, t=typeof m.at==='number'?zuAudio(m.at):h.ctx().currentTime;
+    if(st===0x90&&d[2]>0) h.an(ch,d[1],d[2],t);
+    else if(st===0x80||st===0x90) h.aus(ch,d[1],t);
+    else if(st===0xB0){ if(d[1]===120||d[1]===123) h.flush(ch); else if(h.cc) h.cc(ch,d[1],d[2],t) }
+  };
+  hallo(); zeige();
+  setInterval(()=>{ hallo(); if(L.slave&&Date.now()-L.clk>4000) stopp(); zeige() },1000);
+  el('seqIn').addEventListener('change',()=>{ if(!el('seqIn').checked&&h.ctx()&&h.ok()) h.flush(); zeige() });
+  el('seqSync').addEventListener('change',()=>{ if(!el('seqSync').checked) stopp(); L.halt=false; zeige() });
+  // Browser geben Ton erst nach einer Bedienung im Tab frei
+  const frei=()=>{ h.wecke(); const c=h.ctx(); if(c&&c.state!=='running') c.resume().then(()=>{ hallo(); zeige() },()=>{}); setTimeout(()=>{ hallo(); zeige() },300) };
+  document.addEventListener('pointerdown',frei); document.addEventListener('keydown',frei);
+  return L;
+}
+const SEQ_KANAELE=(std,ohneAus)=>(ohneAus?'':'<option value="-2">aus</option>')+'<option value="-1">Omni</option>'+
+  Array.from({length:16},(_,i)=>`<option value="${i}"${i===std?' selected':''}>${i+1}</option>`).join('');
+const kanalPasst=(sel,ch)=>{ const v=+document.getElementById(sel).value; return v===-1||v===ch };
+
+document.getElementById('seqCh').innerHTML=SEQ_KANAELE(1,true);
+seqKopplung('tb303',{
+  ctx:()=>audioCtx, ok:()=>!!midiVoice, wecke(){ initAudio() }, running:()=>running,
+  start(){
+    clearTimeout(timerID);timerID=null;
+    running=true;pauseStep=null;tieOffen=false;accentCharge=0;lastStepTime=0;
+    const btn=document.getElementById('btn-play');
+    btn.innerHTML='&#9646;&#9646; PAUSE';btn.classList.add('running');
+    document.getElementById('dtext').textContent='SYNC';
+  },
+  stop(){ if(running) stopAll() },
+  clock(n,t,dur){
+    const b=Math.round(15/dur);
+    if(b!==bpm&&b>=20&&b<=400){ setTempo(b); const sl=document.getElementById('tempo-slider'); if(sl) sl.value=b }
+    const idx=n%16;
+    nextNoteTime=t; scheduleStep(idx,t); flashStep(idx);
+  },
+  an(ch,p,v,t){ if(kanalPasst('seqCh',ch)) midiAn(p,v,t) },
+  aus(ch,p,t){ if(kanalPasst('seqCh',ch)) midiAus(p,t) },
+  flush(){ midiStille() }
+});
+document.getElementById('btn-midi').addEventListener('click',async()=>{
+  const b=document.getElementById('btn-midi');
+  if(!navigator.requestMIDIAccess){ b.textContent='kein Web MIDI'; return }
+  await initAudio(); if(audioCtx.state!=='running') await audioCtx.resume();
+  try{
+    const z=await navigator.requestMIDIAccess();
+    const hook=()=>z.inputs.forEach(inp=>{ inp.onmidimessage=e=>{
+      const [st,p,v]=e.data, ch=st&15, c=st&0xF0;
+      if(ch===9||!midiVoice) return;
+      const t=audioCtx.currentTime+0.005;
+      if(c===0x90&&v>0) midiAn(p,v,t);
+      else if(c===0x80||c===0x90) midiAus(p,t);
+      else if(c===0xB0&&(p===120||p===123)) midiStille();
+    } });
+    hook(); z.onstatechange=hook;
+    b.classList.add('an'); b.textContent='MIDI: '+z.inputs.size+' Eingang'+(z.inputs.size===1?'':'e');
+  }catch(e){ b.textContent='MIDI abgelehnt' }
+});
 </script>
 </body>
 </html>

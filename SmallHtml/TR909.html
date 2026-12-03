@@ -1,3 +1,4 @@
+<meta charset="utf-8">
 <title>TR-909 Nachbau</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -113,6 +114,16 @@ footer{color:var(--grau);font-size:12px;display:flex;flex-wrap:wrap;gap:6px 18px
 footer a{color:var(--siebdruck)}
 @media (max-width:640px){ .marke h1{font-size:30px} .raster{grid-template-columns:118px repeat(16,minmax(24px,1fr))} }
 @media (prefers-reduced-motion:reduce){ .pat.wartend{animation:none;outline:2px dashed var(--siebdruck)} }
+
+/* Kopplung an sequencer.html */
+.seqlink{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;margin:10px 0;padding:8px 12px;border-radius:6px;background:#0003;font-size:12px;color:var(--grau)}
+.seqlink b{letter-spacing:.1em;text-transform:uppercase;font-size:11px}
+.seqlink label{display:inline-flex;align-items:center;gap:5px;cursor:pointer}
+.seqlink select{background:#14161a;color:#ddd;border:1px solid #3a3f48;border-radius:3px;font-size:12px;padding:2px 4px}
+.seqlink button{background:#14161a;color:#ddd;border:1px solid #3a3f48;border-radius:3px;font-size:12px;padding:3px 8px;cursor:pointer}
+.seqlink button.an{border-color:var(--siebdruck);color:var(--siebdruck)}
+.seqlink a{color:var(--siebdruck)}
+#seqStat{opacity:.75} #seqStat.an{opacity:1;color:#6c6}
 </style>
 
 <div class="front">
@@ -135,6 +146,15 @@ footer a{color:var(--siebdruck)}
     </div>
   </header>
   <p class="hinweis"><kbd>Leertaste</kbd> Start/Stopp · Schritt-Klick: aus → normal → stark · Instrumentname anklicken = vorhören, <kbd>M</kbd> = stumm · Zeile AC = Total Accent, Zeile FLAM = Doppelschlag · Regler ziehen, Mausrad, Doppelklick = Grundwert <span id="status"></span></p>
+
+  <div class="seqlink" aria-label="Sequencer">
+    <b>Sequencer</b>
+    <label title="Spuren aus sequencer.html mit Ausgabe &bdquo;&rarr; Browser&ldquo; spielen hier die Instrumente (General-MIDI-Drumnoten)"><input type="checkbox" id="seqIn" checked> Noten empfangen</label>
+    <label title="MIDI-Kanal der Schlagzeugspur im Sequencer">Kanal <select id="seqCh"></select></label>
+    <label title="Das gew&auml;hlte Pattern l&auml;uft im Takt des Sequencers mit (dort &bdquo;Takt senden&ldquo; an): Start, Stopp und Tempo kommen vom Lied"><input type="checkbox" id="seqSync" checked> Takt folgen</label>
+    <span id="seqStat"></span>
+    <a href="https://sky4walk.github.io/itzwieseltal/SmallHtml/sequencer.html" target="sequencer" rel="noopener">Sequencer &ouml;ffnen</a>
+  </div>
 
   <section class="feld" aria-label="Instrumente"><div class="instrumente" id="instrumente"></div></section>
 
@@ -627,4 +647,94 @@ function uebernimm(z){
 }
 function baueAlles(){ REG={}; baueTransport(); baueInstrumente(); bauePats(); baueRaster() }
 baueAlles();
+
+/* ---------- Sequencer im Browser ---------- */
+/* ---------- Kopplung an sequencer.html (BroadcastChannel „smallcircuits-midi“) ----------
+   Gleiche Herkunft (sky4walk.github.io) genügt, kein Treiber, kein virtuelles Kabel. Der Sequencer schickt
+   · rohe MIDI-Bytes mit Soll-Zeit {d:[…], at:ms seit 1970} – von Spuren mit Ausgabe „→ Browser“
+   · einen Takt je Sechzehntel {clk:n, at, dur} – n = Takt × 16 + Sechzehntel, jedes Pattern startet auf der Eins
+   · {clkStop:1} beim Anhalten, {flush:1} zum Verstummen, {ping:1} als Rundruf.
+   Diese Seite meldet sich mit {hello:id, audio:bereit}. Alle Zeiten werden in Audiozeit umgerechnet und
+   vorausgeplant – das klappt auch, wenn einer der beiden Tabs im Hintergrund liegt. */
+function seqKopplung(id,h){
+  const L={bc:null,seen:0,clk:0,last:null,slave:false,halt:false,LAT:.03};
+  const el=x=>document.getElementById(x);
+  const bereit=()=>{ const c=h.ctx(); return !!(c&&c.state==='running'&&h.ok()) };
+  const zuAudio=at=>{ const c=h.ctx(); return c.currentTime+Math.max(0,(at-(performance.timeOrigin+performance.now()))/1000)+L.LAT };
+  const hallo=()=>{ if(L.bc) L.bc.postMessage({hello:id,audio:bereit()}) };
+  function zeige(){
+    const s=el('seqStat'); if(!s) return;
+    if(!L.bc){ s.textContent='Dieser Browser kennt keinen BroadcastChannel.'; return }
+    const teile=[], alter=L.seen?(Date.now()-L.seen)/1000:-1;
+    if(L.slave) teile.push('● läuft im Takt des Sequencers');
+    else if(L.halt) teile.push('Takt angehalten – im Sequencer Stopp/Start');
+    if(el('seqIn').checked&&alter>=0) teile.push(alter<3?'● Noten vom Sequencer':'Noten zuletzt vor '+Math.round(alter)+' s');
+    if(!teile.length) teile.push('wartet auf sequencer.html');
+    if(!bereit()) teile.push('hier einmal klicken, damit der Ton angeht');
+    s.textContent=teile.join(' · ');
+    s.classList.toggle('an',L.slave||(alter>=0&&alter<3));
+  }
+  function stopp(){ if(L.slave){ L.slave=false; h.stop() } L.last=null; zeige() }
+  L.stopp=stopp;
+  if(!('BroadcastChannel' in window)){ zeige(); return L }
+  L.bc=new BroadcastChannel('smallcircuits-midi');
+  L.bc.onmessage=e=>{
+    const m=e.data||{};
+    if(m.ping){ hallo(); return }
+    if(m.hello) return;
+    if(m.clkStop){ L.halt=false; stopp(); return }
+    if(m.clk!=null){
+      if(!el('seqSync').checked) return;
+      h.wecke();
+      if(!h.ctx()||!h.ok()) return;
+      L.clk=Date.now();
+      if(L.slave&&!h.running()){ L.slave=false; L.halt=true; zeige() }   // hier von Hand angehalten
+      if(L.halt) return;
+      const sprung=L.last==null||m.clk!==L.last+1; L.last=m.clk;
+      if(!L.slave){ L.slave=true; h.start(); zeige() }
+      h.clock(m.clk,zuAudio(m.at),m.dur,sprung);
+      return;
+    }
+    if(!el('seqIn').checked) return;
+    if(m.flush){ if(h.ctx()&&h.ok()) h.flush(); return }
+    if(!m.d||!m.d.length) return;
+    h.wecke(); if(!h.ctx()||!h.ok()) return;
+    const neu=!L.seen; L.seen=Date.now(); if(neu) zeige();
+    const d=m.d, st=d[0]&0xF0, ch=d[0]&15, t=typeof m.at==='number'?zuAudio(m.at):h.ctx().currentTime;
+    if(st===0x90&&d[2]>0) h.an(ch,d[1],d[2],t);
+    else if(st===0x80||st===0x90) h.aus(ch,d[1],t);
+    else if(st===0xB0){ if(d[1]===120||d[1]===123) h.flush(ch); else if(h.cc) h.cc(ch,d[1],d[2],t) }
+  };
+  hallo(); zeige();
+  setInterval(()=>{ hallo(); if(L.slave&&Date.now()-L.clk>4000) stopp(); zeige() },1000);
+  el('seqIn').addEventListener('change',()=>{ if(!el('seqIn').checked&&h.ctx()&&h.ok()) h.flush(); zeige() });
+  el('seqSync').addEventListener('change',()=>{ if(!el('seqSync').checked) stopp(); L.halt=false; zeige() });
+  // Browser geben Ton erst nach einer Bedienung im Tab frei
+  const frei=()=>{ h.wecke(); const c=h.ctx(); if(c&&c.state!=='running') c.resume().then(()=>{ hallo(); zeige() },()=>{}); setTimeout(()=>{ hallo(); zeige() },300) };
+  document.addEventListener('pointerdown',frei); document.addEventListener('keydown',frei);
+  return L;
+}
+const SEQ_KANAELE=(std,ohneAus)=>(ohneAus?'':'<option value="-2">aus</option>')+'<option value="-1">Omni</option>'+
+  Array.from({length:16},(_,i)=>`<option value="${i}"${i===std?' selected':''}>${i+1}</option>`).join('');
+const kanalPasst=(sel,ch)=>{ const v=+document.getElementById(sel).value; return v===-1||v===ch };
+
+$('#seqCh').innerHTML=SEQ_KANAELE(9,true);
+seqKopplung('tr909',{
+  ctx:()=>ctx, ok:()=>!!masterBus, wecke(){ if(!ctx) initAudio() }, running:()=>laeuft,
+  start(){
+    if(intervall){ clearInterval(intervall); intervall=null }
+    laeuft=true; zaehler=0; visQ=[]; ohGain=null;
+    const b=$('#start'); b.textContent='■ Stopp'; b.classList.add('laeuft');
+  },
+  stop(){ if(laeuft) stoppe() },
+  clock(n,t,dur,sprung){
+    const bpm=Math.round(150/dur)/10;
+    if(Math.abs(bpm-S.bpm)>.05&&bpm>=20&&bpm<=400){ S.bpm=bpm; if(REG.bpm) REG.bpm.setze(bpm); $('#tempoWert').textContent=bpm.toFixed(1) }
+    if(sprung) zaehler=n;
+    planeSchritt(n,t+((n%2)?S.shuffle*dur*.6:0));
+  },
+  an(ch,p,v,t){ const ri=GM[p]; if(kanalPasst('seqCh',ch)&&ri!=null&&!S.mute[ri]) spiele(ri,t,.45+.6*v/127) },
+  aus(){},
+  flush(){ abwuergen(ctx.currentTime) }
+});
 </script>
