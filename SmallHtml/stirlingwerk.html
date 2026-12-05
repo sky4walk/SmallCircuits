@@ -81,6 +81,7 @@ footer a{color:#8fc1ff}
       <button id="bZur">◀ 5°</button>
       <button id="bVor">5° ▶</button>
       <button id="bPhase">Nächste Phase ⏭</button>
+      <button id="bScad" title="Alle Teile als eine OpenSCAD-Datei (mm), zusammengebaut oder als Drucklayout">⬇ OpenSCAD</button>
     </div>
     <label>Voreinstellung
       <select id="preset">
@@ -427,7 +428,7 @@ function neuRechnen() {
 /* Frei nachempfunden: „3D Printed Stirling Engine Type Alpha“ von petrzmax (Thingiverse 2778891).
    Maßstab: 1 Einheit = 1 cm. Kurbelwelle entlang z, Spritzen entlang +x. */
 let scene, camera, renderer, controls, MA = null;
-const G3 = { r: 1.5, y: 6, zH: 1.8, zC: -1.8, Rin: 0.75, Rout: 0.9, xFlansch: 8.8, xTDC: 12.5, cl: 0.3, wolle: 1.6, stange: 4 };
+const G3 = { r: 1.5, y: 6, zH: 1.95, zC: -1.95, zW: 1.45, zWelle: 1.65, zZapfen: 2.25, Rin: 0.75, Rout: 0.9, xFlansch: 8.8, xTDC: 12.5, cl: 0.3, wolle: 1.6, stange: 4 };
 G3.L = G3.xTDC - G3.stange - G3.r;   // Abstand Welle – Kolbenbolzen in Mittelstellung
 G3.xWolle = G3.xTDC + G3.cl;          // hier beginnt die Wolle
 G3.xSpitze = G3.xWolle + G3.wolle;    // Ende des Glaszylinders
@@ -496,8 +497,8 @@ function baueMaschine() {
     const m = new THREE.Mesh(g, weiss); m.position.z = z; root.add(m);
     rohr(V3(0, y, z - 0.28), V3(0, y, z + 0.28), 0.42, stahl, root);  // Kugellager
   }
-  // Welle
-  rohr(V3(0, y, -2.9), V3(0, y, 2.9), 0.2, stahl, root);
+  // Welle: endet in den Kurbelscheiben (fliegende Kurbeln außen, Pleuel laufen außerhalb der Welle)
+  rohr(V3(0, y, -G3.zWelle), V3(0, y, G3.zWelle), 0.2, stahl, root);
 
   // Schwungrad mit Mutternkranz
   const schwung = new THREE.Group(); schwung.position.set(0, y, 0); root.add(schwung);
@@ -524,11 +525,13 @@ function baueMaschine() {
   // Kurbeln (heiß vorne z>0, kalt hinten z<0), Pleuel, Kolbenaufnahmen
   const mkKurbel = (zs) => {
     const g = new THREE.Group(); g.position.set(0, y, 0); root.add(g);
-    const zw = zs * 2.45;
-    rohr(V3(0, 0, zw - 0.25), V3(0, 0, zw + 0.25), 0.75, weiss, g);
-    const arm = new THREE.Mesh(new THREE.BoxGeometry(G3.r, 1.1, 0.5), weiss); arm.position.set(G3.r / 2, 0, zw); g.add(arm);
-    rohr(V3(G3.r, 0, zw - 0.25), V3(G3.r, 0, zw + 0.25), 0.55, weiss, g);
-    rohr(V3(G3.r, 0, zw), V3(G3.r, 0, zs * 1.55), 0.15, stahl, g);   // Kurbelzapfen
+    // Kurbelscheibe sitzt am Wellenende (innen zum Lager), der Zapfen zeigt nach außen
+    const zw = zs * G3.zW;
+    rohr(V3(0, 0, zw - 0.2), V3(0, 0, zw + 0.2), 0.75, weiss, g);
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(G3.r, 1.1, 0.4), weiss); arm.position.set(G3.r / 2, 0, zw); g.add(arm);
+    rohr(V3(G3.r, 0, zw - 0.2), V3(G3.r, 0, zw + 0.2), 0.55, weiss, g);
+    rohr(V3(G3.r, 0, zw), V3(G3.r, 0, zs * G3.zZapfen), 0.15, stahl, g);   // Kurbelzapfen
+    rohr(V3(G3.r, 0, zs * (G3.zZapfen - 0.06)), V3(G3.r, 0, zs * (G3.zZapfen + 0.02)), 0.26, stahl, g, 16);   // Sicherungsscheibe
     return g;
   };
   const mkPleuel = () => {
@@ -665,8 +668,8 @@ function update3D(s, zeit) {
   const ideal = P.modell === 'ideal';
   for (const [pl, th, sp, z] of [[MA.pH, thH, MA.sH, G3.zH], [MA.pC, thC, MA.sC, G3.zC]]) {
     pl.g.visible = !ideal;
-    const a = V3(r * Math.cos(th), y + r * Math.sin(th), z * 0.86);
-    const b = V3(sp.kolben.position.x, y, z * 0.86);
+    const a = V3(r * Math.cos(th), y + r * Math.sin(th), z);
+    const b = V3(sp.kolben.position.x, y, z);
     const d = b.clone().sub(a), len = d.length();
     pl.g.position.copy(a); pl.g.rotation.set(0, 0, Math.atan2(d.y, d.x));
     pl.bar.scale.x = len; pl.auge2.position.x = len;
@@ -909,6 +912,228 @@ $('bPhase').onclick = () => {
   stopp(); const start = E.S[idx()].phase; let n = 0;
   while (E.S[idx()].phase === start && n++ < N) theta += ZWEIPI / N;
   theta += 3 * ZWEIPI / N; // ein Stück in die neue Phase hinein
+};
+
+/* ===================== OpenSCAD-Export (monolithisch, mm) ===================== */
+function scadText() {
+  const mm = v => +(v * 10).toFixed(2);
+  const P = par();
+  const grad = a => +((a * 180 / Math.PI) % 360 + 360) % 360;
+  // Grundplatte: dieselbe Knochenform wie in der 3D-Ansicht
+  const oben = [];
+  for (let i = 0; i <= 80; i++) {
+    const x = -6.5 + 24 * i / 80, e = Math.pow(Math.abs((x - 5.5) / 12), 6);
+    const w = (2.4 + 2.4 * Math.exp(-(((x + 0.5) / 3.6) ** 2)) + 1.8 * Math.exp(-(((x - 13.5) / 3.8) ** 2))) * Math.sqrt(Math.max(0, 1 - e));
+    oben.push([mm(x), mm(Math.max(w, 0.05))]);
+  }
+  const poly = oben.concat(oben.slice().reverse().map(p => [p[0], -p[1]])).map(p => `[${p[0]},${p[1]}]`).join(',');
+  const kw = Math.round(grad(theta - Math.PI)), ph = Math.round(P.alpha * 180 / Math.PI);
+  return `// =====================================================================
+// Stirlingwerk – Alpha-Stirlingmotor mit zwei Glasspritzen
+// Export aus https://sky4walk.github.io/SmallCircuits/SmallHtml/stirlingwerk.html
+// Frei nachempfunden: "3D Printed Stirling Engine Type Alpha", petrzmax,
+// Thingiverse 2778891 (CC BY-NC-SA). Mehr: https://itzwieseltal.wordpress.com
+// Monolithisch, keine include/use. Alle Maße in mm.
+//
+// Kaufteile: Welle Ø4 x ${mm(2 * G3.zWelle)} mm (Silberstahl), 2 Kugellager 4x8x3 (MR84),
+//   2 Kurbelzapfen Ø3 x ${mm(G3.zZapfen - G3.zW + 0.2)} mm, 2 Kolbenbolzen Ø2, 12 Muttern M4 (Schwungmasse),
+//   2 Glasspritzen (Außen-Ø ${mm(2 * G3.Rout)}), Stahlwolle, Kupferwolle, Silikonschlauch.
+// Kurbeln sitzen fliegend AUSSEN an den Wellenenden: Die Welle endet in der
+// Kurbelscheibe, der Zapfen zeigt nach außen, das Pleuel läuft außerhalb der Welle.
+// =====================================================================
+
+/* [Ansicht] */
+// zusammen = Zusammenbau, druck = alle Teile flach, sonst ein einzelnes Teil druckfertig
+ansicht = "zusammen"; // [zusammen, druck, grundplatte, lagerbock, schwungrad, kurbelscheibe, pleuel, kolbenaufnahme, zylinderbock]
+// Stückzahl beim Einzelteil (Lagerbock, Kurbelscheibe, Pleuel, Kolbenaufnahme brauchst du je 2x)
+anzahl = 1; // [1:4]
+kurbelwinkel = ${kw};          // Winkel der heißen Kurbel (0° = Kolben am inneren Totpunkt)
+phase        = ${ph};          // die kalte Kurbel eilt um diesen Winkel nach
+geister      = true;         // Kaufteile (Welle, Spritzen, Zapfen) transparent zeigen
+
+/* [Kaufteile] */
+welle_d      = 4;
+lager_di     = 4;
+lager_da     = 8;
+lager_b      = 3;
+zapfen_d     = 3;
+bolzen_d     = 2;
+spritze_da   = ${mm(2 * G3.Rout)};     // Außen-Ø Glaszylinder
+stange_d     = 6.4;    // Ø Kolbenstange der Spritze
+spiel        = 0.2;    // Druckspiel für Bohrungen
+
+/* [Geometrie aus der Simulation] */
+wh   = ${mm(G3.y)};      // Wellenhöhe über Tisch
+kr   = ${mm(G3.r)};      // Kurbelradius (Hub = 2*kr)
+pl   = ${mm(G3.L)};      // Pleuellänge (Augenabstand)
+yZyl = ${mm(G3.zH)};     // Abstand Spritzenachse / Pleuelebene von der Mitte
+yLag = 8.5;    // Lagerböcke
+yScheibe = ${mm(G3.zW)}; // Mitte Kurbelscheibe
+weEnde = ${mm(G3.zWelle)};
+zaEnde = ${mm(G3.zZapfen)};
+xF   = ${mm(G3.xFlansch)};   // Spritzenflansch
+xS   = ${mm(G3.xSpitze)};   // Ende Glaszylinder
+xOT  = ${mm(G3.xTDC)};   // Kolbenstirn im oberen Totpunkt
+stangeL = ${mm(G3.stange)};   // Kolbenbolzen -> Kolbenstirn
+pd   = 3;      // Pleueldicke
+$fn  = 64;
+
+function kolbenx(a) = kr*cos(a) + sqrt(pl*pl - pow(kr*sin(a), 2));
+function pleuelwinkel(a) = atan2(-kr*sin(a), kolbenx(a) - kr*cos(a));
+
+// ---------------------------------------------------------------- Teile
+module grundplatte() {
+  linear_extrude(8) polygon([${poly}]);
+}
+
+module lagerbock_profil() {
+  difference() {
+    union() {
+      polygon([[-24,8],[24,8],[7.5,wh],[-7.5,wh]]);
+      translate([0,wh]) circle(7.5);
+    }
+    translate([0,30]) circle(7.5);
+    translate([0,wh]) circle(d=lager_da);   // Lager einpressen
+  }
+}
+module lagerbock() { linear_extrude(lager_b + 1) lagerbock_profil(); }
+
+function spirale(a0, t) = [ (7 + 23*t)*cos(a0 + 63*t), (7 + 23*t)*sin(a0 + 63*t) ];
+module schwungrad() {
+  difference() {
+    union() {
+      linear_extrude(5, center=true) difference() {
+        circle(48);
+        circle(29);
+        for (i = [0:11]) rotate(i*30) translate([38.5,0]) circle(r=4.2, $fn=6);   // M4-Muttern
+      }
+      for (i = [0:2]) linear_extrude(4.4, center=true)
+        for (k = [0:11]) hull() {
+          translate(spirale(i*120, k/12)) circle(2.2, $fn=20);
+          translate(spirale(i*120, (k+1)/12)) circle(2.2, $fn=20);
+        }
+      cylinder(r=8, h=6, center=true);
+    }
+    cylinder(d=welle_d + spiel, h=10, center=true);
+  }
+}
+
+// liegt mit der Lagerseite auf z=0, Zapfen zeigt nach +z (außen)
+module kurbelscheibe() {
+  difference() {
+    linear_extrude(4) hull() { circle(7.5); translate([kr,0]) circle(5.5); }
+    translate([0,0,-1]) cylinder(d=welle_d + spiel/2, h=6);      // Welle (Sackloch wäre auch möglich)
+    translate([kr,0,-1]) cylinder(d=zapfen_d, h=6);              // Zapfen einpressen
+    translate([-8,0,2]) rotate([0,90,0]) cylinder(d=2.6, h=8);   // M3-Madenschraube
+  }
+}
+
+module pleuel() {
+  difference() {
+    linear_extrude(pd) hull() { circle(3.6); translate([pl,0]) circle(3.6); }
+    translate([0,0,-1]) cylinder(d=zapfen_d + spiel, h=pd+2);
+    translate([pl,0,-1]) cylinder(d=bolzen_d + spiel, h=pd+2);
+  }
+}
+
+// Ursprung = Kolbenbolzen, Spritzenstange zeigt nach +x
+module kolbenaufnahme() {
+  difference() {
+    union() {
+      translate([-3.5,-4.5,-2.5]) cube([9,9,5]);
+      translate([4.5,0,0]) rotate([0,90,0]) cylinder(r=6.2, h=8);
+    }
+    translate([-5,-(pd+0.8)/2,-4]) cube([9.4, pd+0.8, 8]);           // Schlitz fürs Pleuel
+    rotate([90,0,0]) cylinder(d=bolzen_d, h=12, center=true);        // Kolbenbolzen
+    translate([5.6,0,0]) rotate([0,90,0]) cylinder(d=stange_d + spiel, h=8);
+    translate([9,0,0]) cylinder(d=2.6, h=8);                         // M3 zum Klemmen
+  }
+}
+
+// Spritzenhalter: Stütze + Auflage + zwei Doppelklemmen (Weltkoordinaten, steht auf z=8)
+module zylinderbock() {
+  xm = (xF + xS)/2 + 3;
+  rotate([90,0,0]) linear_extrude(4, center=true) difference() {
+    polygon([[xF-6,8],[xS+12,8],[xS+4,wh-7],[xF+4,wh-7]]);
+    translate([xm,30]) scale([20,14]) circle(1);
+  }
+  translate([xm - (xS-xF+8)/2, -6, wh-7]) cube([xS-xF+8, 12, 2]);
+  for (x = [xF+3.5, xS+2.5]) {
+    translate([x-3, -10, wh-5]) cube([6, 20, 10]);
+    for (s = [-1,1]) translate([x-3, s*yZyl, wh]) rotate([0,90,0]) difference() {
+      cylinder(r=spritze_da/2 + 1.7, h=6);
+      translate([0,0,-1]) cylinder(d=spritze_da + spiel, h=8);
+    }
+  }
+}
+
+// ---------------------------------------------------------------- Kaufteile (Geister)
+module spritze(s, a) {
+  x = kolbenx(a);
+  translate([0, s*yZyl, wh]) {
+    translate([xF,0,0]) rotate([0,90,0]) difference() {
+      cylinder(d=spritze_da, h=xS-xF);
+      translate([0,0,-1]) cylinder(d=spritze_da-3, h=xS-xF+2);
+    }
+    translate([xF-2,0,0]) rotate([0,90,0]) cylinder(r=14.5, h=2);
+    translate([xS,0,0]) rotate([0,90,0]) cylinder(d1=spritze_da, d2=4.8, h=5.5);
+    translate([x+5,0,0]) rotate([0,90,0]) cylinder(d=stange_d, h=stangeL-11);   // Kolbenstange
+    translate([x+stangeL-6,0,0]) rotate([0,90,0]) cylinder(d=spritze_da-3, h=6);  // Kolben
+  }
+}
+
+// ---------------------------------------------------------------- Zusammenbau
+// s = -1: heiße Seite (vorne, -y), s = +1: kalte Seite (hinten, +y)
+module triebwerk(s, a) {
+  m = s < 0 ? [0,0,0] : [0,1,0];
+  translate([0,0,wh]) mirror(m) rotate([90,0,0]) {
+    translate([0,0,yScheibe-2]) rotate(a) {
+      kurbelscheibe();
+      if (geister) %translate([kr,0,-2]) cylinder(d=zapfen_d, h=zaEnde-yScheibe+2);
+    }
+    translate([kr*cos(a), kr*sin(a), yZyl - pd/2]) rotate(pleuelwinkel(a)) pleuel();
+  }
+  translate([kolbenx(a), s*yZyl, wh]) kolbenaufnahme();
+  if (geister) %spritze(s, a);
+}
+
+module zusammen() {
+  color("white") grundplatte();
+  for (s = [-1,1]) color("white") translate([0, s*yLag, 0]) rotate([90,0,0]) translate([0,0,-(lager_b+1)/2]) lagerbock();
+  translate([0,0,wh]) rotate([90,0,0]) rotate(kurbelwinkel) color("white") schwungrad();
+  if (geister) %translate([0,0,wh]) rotate([90,0,0]) cylinder(d=welle_d, h=2*weEnde, center=true);
+  color("white") triebwerk(-1, kurbelwinkel);
+  color("white") triebwerk( 1, kurbelwinkel - phase);
+  color("white") zylinderbock();
+}
+
+module druck() {
+  translate([0,0,0]) grundplatte();
+  for (i = [0:1]) translate([-35 + i*55, -240, 0]) lagerbock();
+  translate([90, -105, 3]) schwungrad();
+  for (i = [0:1]) translate([160, -70 - i*22, 0]) kurbelscheibe();
+  for (i = [0:1]) translate([-60, -125 - i*12, 0]) pleuel();
+  for (i = [0:1]) translate([-60 + i*20, -160, 3.5]) rotate([0,-90,0]) kolbenaufnahme();
+  translate([-40, 120, -8]) zylinderbock();   // Klemmringe brauchen Stützmaterial
+}
+
+if (ansicht == "zusammen") zusammen();
+else if (ansicht == "druck") druck();
+else for (i = [0:anzahl-1]) {
+  if (ansicht == "grundplatte") translate([0, i*110, 0]) grundplatte();
+  else if (ansicht == "lagerbock") translate([i*55, 0, 0]) lagerbock();
+  else if (ansicht == "schwungrad") translate([i*105, 0, 3]) schwungrad();
+  else if (ansicht == "kurbelscheibe") translate([0, i*20, 0]) kurbelscheibe();
+  else if (ansicht == "pleuel") translate([0, i*12, 0]) pleuel();
+  else if (ansicht == "kolbenaufnahme") translate([i*20, 0, 3.5]) rotate([0,-90,0]) kolbenaufnahme();
+  else if (ansicht == "zylinderbock") translate([0, i*70, -8]) zylinderbock();
+}
+`;
+}
+$('bScad').onclick = () => {
+  const blob = new Blob([scadText()], { type: 'text/plain' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'stirlingmotor_alpha.scad';
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 };
 
 if (window.THREE && THREE.OrbitControls) { init3D(); }
