@@ -294,6 +294,7 @@
         <button class="preset-btn" data-preset="gliderE">E-Gleiter</button>
         <button class="preset-btn" data-preset="collide">A trifft E</button>
         <button class="preset-btn" data-preset="nks">NKS-CTS {{}},{1}</button>
+        <button class="preset-btn" data-preset="smith" title="Beispiel aus Alex Smiths Beweis (2007): Startwort 110, Regeln 11 · 0 · 01 · ∅">Smith-CTS 110 · 11 0 01 ∅</button>
       </div>
     </div>
 
@@ -368,6 +369,32 @@
       <div class="param-hint" style="margin-top:6px">Exportiert den Lichtkegel des Ausschnitts mit dem gewählten Rand; nach N Durchläufen ist der Ausschnitt exakt (Details als #-Kommentar in der Datei).</div>
       <button class="btn-secondary" id="btn-export-tm" style="width:100%;margin-top:8px"
         title="Vollständige Turing-Maschine: Band + Rule-110-Transitionen (.tm-Format)">⬇ TM exportieren (Band + 110-Transitionen)</button>
+    </div>
+
+    <div class="divider"></div>
+
+    <div>
+      <div class="section-label">Turing-Maschine (Wolfram 2,3 · Smith) exportieren</div>
+      <div class="param-row">
+        <span>CTS-Schritte</span>
+        <input type="number" id="w23-steps" min="1" max="12" value="2" style="width:72px">
+        <span class="param-val" style="font-size:10px">CTS aus dem Feld oben</span>
+      </div>
+      <div class="param-row" style="margin-top:6px">
+        <span>Linker Rand</span>
+        <select id="w23-left">
+          <option value="smith" selected>wie bei Smith (Kopf auf Zelle 0)</option>
+          <option value="compact">kompakt (kürzeres Band)</option>
+        </select>
+      </div>
+      <div class="param-hint" style="margin-top:6px">Universelle (2,3)-Maschine nach Alex Smith: CTS → System 5 → System 4 → Band aus a/b/c. Endliche Fassung für n CTS-Schritte; das Band wächst sehr schnell (schon 3–5 Schritte ergeben Hunderttausende bis Millionen Zellen). „Prüfen“ lässt die (2,3)-Maschine laufen und liest die CTS-Bits zurück.</div>
+      <div class="ctrl-row" style="margin-top:8px">
+        <button class="btn-secondary" id="btn-export-w23" style="flex:1"
+          title="Wolframs (2,3)-Maschine mit Smith-Band für das CTS (.tm-Format)">⬇ (2,3)-TM exportieren</button>
+        <button class="btn-step" id="btn-check-w23" title="(2,3)-Maschine laufen lassen und CTS-Bits zurücklesen">▶ Prüfen</button>
+      </div>
+      <div id="w23-status" class="status-bar status-info" style="margin-top:8px;display:none"></div>
+      <pre id="w23-out" class="trace"></pre>
     </div>
 
     <div class="divider"></div>
@@ -915,6 +942,14 @@ const PRESETS = {
 document.querySelectorAll('.preset-btn').forEach(btn => {
   btn.addEventListener('click', () => {
     const key = btn.dataset.preset;
+    if (key === 'smith') {                     // Beispiel aus Smiths Beweis für den (2,3)-Export
+      ctsInput.value = '(1,1,0)\n(0,1,1,1)\n(1,1,0)\n(2,1,0,1)\n(3,1,)';
+      document.getElementById('w23-steps').value = 3;
+      showCTSStatus('Smith-CTS eingetragen: Startwort 110, Regeln 11 · 0 · 01 · ∅ (Beispiel aus dem Beweis von 2007).', 'info');
+      showW23('Smith-CTS geladen, 3 CTS-Schritte – jetzt „⬇ (2,3)-TM exportieren“ oder „▶ Prüfen“.', 'info');
+      document.getElementById('w23-out').scrollIntoView({ block: 'nearest' });
+      return;
+    }
     if (key === 'nks') {                       // NKS-Prüfbeispiel durch den Konverter
       ctsInput.value = '(1)\n(0,1,)';
       btnConvCTS.click();
@@ -1474,6 +1509,357 @@ btnConvCTS.addEventListener('click', () => {
     } catch (e) { showCTSStatus('✗ ' + e.message, 'err'); console.error(e); }
   }, 10);
 });
+// ═══════════════════════════════════════════════════════════
+//  TM-EXPORT  —  CTS → Wolframs (2,3)-Turingmaschine nach Alex Smith (2007)
+//  Kette: CTS → verdoppeltes CTS → System 5 (Sack + Regeln) → System 4
+//  (Mengen und Sterne) → System 3/0 (Band aus 0, 1, 2 für die (2,3)-Maschine).
+//  Endliche Fassung: die Maschine rechnet n CTS-Schritte nach und läuft danach
+//  rechts aus dem kodierten Bereich (Smiths Halte-Signal).
+//  Geprüft (eigener (2,3)-Simulator): jeder Block wird im selben Scan erstmals
+//  betreten wie die entsprechende Menge in System 4; daraus lassen sich die
+//  gelesenen CTS-Bits zurückgewinnen (Prüfen-Knopf).
+// ═══════════════════════════════════════════════════════════
+const W23_RULES = '(0,a,1,b,R) (0,b,0,c,L) (0,c,0,b,L)\n(1,a,0,c,L) (1,b,1,c,R) (1,c,0,a,R)';
+const W23_MAX_CELLS = 8e6;
+
+// verdoppeltes CTS: jedes Bit doppelt, hinter jede Regel eine leere Regel
+function w23Double(rules, init) {
+  const D = s => { const o = []; for (const b of s) o.push(b, b); return o; };
+  const R = [];
+  for (const r of rules) R.push(D(r), []);
+  return { rules: R, init: D(init) };
+}
+// CTS-Lauf: gelesene Kopfbits (höchstens maxSteps), Band danach
+function w23CtsRun(rules, init, maxSteps) {
+  const tape = init.slice(); let k = 0, head = 0; const reads = [];
+  for (let t = 0; t < maxSteps && head < tape.length; t++) {
+    const h = tape[head++]; reads.push(h);
+    if (h === 1) for (const v of rules[k]) tape.push(v);
+    k = (k + 1) % rules.length;
+  }
+  return { reads, rest: tape.length - head };
+}
+// System 5 aus dem verdoppelten CTS, N Schritte (je Schritt zwei S5-Regeln)
+function w23ToS5(D, N) {
+  const bag = []; let v = 1;
+  for (const b of D.init) { bag.push(v, v + (b ? 2 : 1)); v = bag[bag.length - 1] + 1; }
+  let top = bag[bag.length - 1];
+  const rules = [];
+  for (let i = 0; i < N; i++) {
+    const s = D.rules[i % D.rules.length], sec = [];
+    for (let j = 0; j < s.length; j += 2) { const lo = top + 3, hi = lo + (s[j] ? 3 : 1); sec.push(lo, hi); top = hi; }
+    const first = sec.map(x => x + 2);
+    if (sec.length) top = Math.max(top, first[first.length - 1]);
+    rules.push(first, sec);
+  }
+  return { bag, rules };
+}
+// System 5 laufen lassen: Runden, in denen Regeln hinzukommen
+function w23S5Run(s5, maxRounds = 1e6) {
+  let bag = new Map(); for (const x of s5.bag) bag.set(x, (bag.get(x) || 0) + 1);
+  let used = 0, shift = 0;            // Regeln: Wert + shift (alle gleichzeitig erhöht)
+  const events = [];
+  for (let rnd = 1; rnd < maxRounds; rnd++) {
+    const nb = new Map();
+    for (const [x, c] of bag) if (c % 2) nb.set(x - 1, 1);
+    bag = nb; shift++;
+    if (bag.has(0)) {
+      bag.delete(0);
+      if (used >= s5.rules.length) return { events, rounds: rnd, halted: true };
+      for (const x of s5.rules[used]) { const y = x + shift; bag.set(y, (bag.get(y) || 0) + 1); }
+      events.push(rnd); used++;
+    }
+  }
+  return { events, rounds: maxRounds, halted: false };
+}
+const w23Odd = arr => { const m = new Map(); for (const x of arr) m.set(x, (m.get(x) || 0) ^ 1); return [...m].filter(e => e[1]).map(e => e[0]); };
+
+// System 4 (Mengen und Sterne) simulieren und prüfen: Regelmenge k wird erstmals im
+// Scan 2·e_k−1 betreten, die Emulation endet nach 2·Runden−1 Scans in Zustand C.
+// Mengen: sortiertes Array, Startindex lo, verzögerte Verringerung d (Wert = a − d).
+function w23S4Check(s5, f, G, H, U, events, scans) {
+  const STAR = null, tape = [];
+  const mk = (arr, id) => ({ a: arr, lo: 0, d: 0, id });
+  tape.push(mk(w23Odd(s5.bag).map(x => 2 * x - 2).sort((a, b) => a - b), -1));
+  const add = (arr, id = -1) => { tape.push(STAR); tape.push(mk(arr, id)); };
+  for (let i = 0; i < f; i++) add([]);
+  const full = () => Array.from({ length: U + 1 }, (_, i) => i);
+  s5.rules.forEach((r, k) => {
+    const ex = new Set(w23Odd(r).map(x => f + 3 + 2 * x));
+    add(full().filter(v => !ex.has(v)), k);
+    for (let i = 0; i < G; i++) add([]);
+    add(full());
+    for (let i = 0; i < H; i++) add([]);
+  });
+  const first = new Array(s5.rules.length).fill(-1);
+  let i = 0, st = 0, sc = 0, steps = 0;            // st: 0=A 1=B 2=C
+  // Sterne werden nicht gelöscht, sondern als „tot“ markiert (verkettete Liste über prev/next)
+  const n = tape.length, prev = new Int32Array(n), next = new Int32Array(n);
+  for (let k = 0; k < n; k++) { prev[k] = k - 1; next[k] = k + 1; }
+  const del = k => { if (prev[k] >= 0) next[prev[k]] = next[k]; if (next[k] < n) prev[next[k]] = prev[k]; };
+  const toggle1 = S => {
+    const v = S.d + 1, a = S.a;
+    let j = S.lo; while (j < a.length && a[j] < v) j++;
+    if (j < a.length && a[j] === v) a.splice(j, 1); else a.splice(j, 0, v);
+  };
+  while (true) {
+    if (++steps > 5e8) return { ok: false, why: 'zu viele Schritte' };
+    if (i >= n) {
+      const ok = st === 2 && sc === scans && first.every((x, k) => x === 2 * events[k] - 1);
+      return { ok, steps, why: ok ? '' : `Ende nach ${sc} Scans (erwartet ${scans}), Zustand ${'ABC'[st]}` };
+    }
+    const x = tape[i];
+    if (x === STAR) {
+      if (st === 0) { const r = next[i]; del(i); i = r; st = 1; }
+      else if (st === 1) { const l = prev[i]; del(i); i = l; st = 0; }
+      else { i = next[i]; if (i < n) toggle1(tape[i]); }
+    } else {
+      if (st === 0) { if (prev[i] < 0) st = 1; else i = prev[i]; }
+      else {
+        if (prev[i] < 0) sc++;
+        if (x.id >= 0 && first[x.id] < 0) first[x.id] = sc;
+        if (x.lo < x.a.length && x.a[x.lo] === x.d) { x.lo++; st = st === 1 ? 2 : 1; }
+        x.d++; i = next[i];
+      }
+    }
+  }
+}
+
+// Einzelmengen-Zeilen (Regel 60, Pascal mod 2) als Bitfelder
+function w23Rows(L) {
+  const rows = []; let r = new Uint8Array(L); r[0] = 1;
+  for (let k = 0; k < L; k++) {
+    rows.push(r); const n = new Uint8Array(L);
+    for (let i = 0; i < L; i++) n[i] = r[i] ^ (i ? r[i - 1] : 0);
+    r = n;
+  }
+  return rows;
+}
+// Menge → Block aus 1/2 der Länge L (Parität im Scan n ungerade ⇔ n in der Menge),
+// Ränder auf 2 gebracht durch Kippen aller / gerader / ungerader Zellen (paritätsneutral).
+function w23Block(set, L, rows) {
+  const x = new Uint8Array(L);
+  for (const k of set) {
+    if (k < 0 || k >= L - 3) throw new Error(`Mengenelement ${k} passt nicht in Blocklänge ${L}`);
+    const r = rows[k]; for (let i = 0; i < L; i++) x[i] ^= r[i];
+  }
+  if (!x[0] && !x[L - 1]) for (let i = 0; i < L; i++) x[i] ^= 1;
+  else if (!x[0]) for (let i = 0; i < L; i += 2) x[i] ^= 1;
+  else if (!x[L - 1]) for (let i = 1; i < L; i += 2) x[i] ^= 1;
+  const b = new Uint8Array(L); for (let i = 0; i < L; i++) b[i] = x[i] ? 2 : 1;
+  return b;
+}
+
+// Gesamtkonstruktion. n = Originalschritte des CTS.
+function buildSmith23(rules, init, n, smithLeft = true) {
+  if (!init.length) throw new Error('Startband ist leer.');
+  const D = w23Double(rules, init);
+  let N = 2 * n, note = '';
+  const ref = w23CtsRun(D.rules, D.init, N);
+  if (ref.reads.length < N || ref.rest === 0) {
+    const k = Math.ceil(ref.reads.length / 2);        // Originalschritt, nach dem das Band leer ist
+    N = 2 * k - 1;
+    note = `CTS hält nach ${k} Schritt(en) (Band leer) – kodiert werden diese ${k} Schritt(e).`;
+    n = k;
+  }
+  const s5 = w23ToS5(D, N);
+  const run5 = w23S5Run(s5);
+  if (!run5.halted) throw new Error('System 5 endet nicht – Konstruktion nicht anwendbar.');
+  const rnd = run5.rounds;
+  let rmax = 0; for (const r of s5.rules) for (const x of r) rmax = Math.max(rmax, x);
+    const scans = 2 * rnd - 1;                          // Scans bis zum Halt (System 4)
+  let f = 2 * rnd + 2, U = 2 * f + 3 + 2 * rmax + 2 * rnd, chk = null;
+  for (let tries = 0; ; tries++) {                    // System 4 prüfen, sonst Ränder vergrößern
+    chk = w23S4Check(s5, f, f + 2, f, U, run5.events, scans);
+    if (chk.ok) break;
+    if (tries >= 3) throw new Error('System-4-Prüfung fehlgeschlagen: ' + chk.why);
+    f += 8; U += 64;
+  }
+  const G = f + 2, H = f;
+  let L = 1; while (L < Math.max(U, scans) + 4) L *= 2;
+  let m = 1; while (2 * m + 1 < scans + 2) m = 2 * m + 1;
+  const nSets = 1 + f + s5.rules.length * (G + H + 2);
+  const leftLen = smithLeft ? 4 * L * L : (scans + 3) * (m + 1) + m + 2;
+  const est = leftLen + nSets * L + 1;
+  if (est > W23_MAX_CELLS) throw new Error(`Band zu lang (≈ ${(est / 1e6).toFixed(1)} Mio. Zellen) – weniger CTS-Schritte wählen` + (smithLeft ? ' oder den kompakten linken Rand.' : '.'));
+
+  const rows = w23Rows(L), cache = new Map();
+  const blk = set => { const key = set.join(','); let b = cache.get(key); if (!b) { b = w23Block(set, L, rows); cache.set(key, b); } return b; };
+  const tape = new Uint8Array(est);
+  let p = 0;
+  let head;
+  if (smithLeft) {
+    // linker Rand wie bei Smith: „0222…2“ (2L−1 Zweien) 2L−4 mal, dann 0, 2L−2 Zweien, 1.
+    // Kopf auf der allerersten 0 (Zelle 0) in Zustand A; der erste Durchlauf formt den
+    // Rand in „221212…21210“ um.
+    for (let c = 0; c < 2 * L - 4; c++) { tape[p++] = 0; for (let i = 0; i < 2 * L - 1; i++) tape[p++] = 2; }
+    tape[p++] = 0; for (let i = 0; i < 2 * L - 2; i++) tape[p++] = 2; tape[p++] = 1;
+    head = 0;
+  } else {
+    // kompakter Rand: (0 2^m)^k, dann 0 2^m 1 2^m; Kopf auf dieser letzten 0
+    for (let c = 0; c < scans + 2; c++) { tape[p++] = 0; for (let i = 0; i < m; i++) tape[p++] = 2; }
+    head = p;
+    tape[p++] = 0; for (let i = 0; i < m; i++) tape[p++] = 2; tape[p++] = 1; for (let i = 0; i < m; i++) tape[p++] = 2;
+  }
+  const put = (set, star) => { const b = blk(set), s = p; tape.set(b, p); if (star) tape[p] = 0; p += L; return s; };
+  const bagSet = w23Odd(s5.bag).map(x => 2 * x - 2).sort((a, b) => a - b);
+  const bagStart = put(bagSet, false);
+  for (let i = 0; i < f; i++) put([], true);
+  const full = Array.from({ length: U + 1 }, (_, i) => i);
+  const ruleStart = [];
+  for (const r of s5.rules) {
+    const ex = new Set(w23Odd(r).map(x => f + 3 + 2 * x));
+    ruleStart.push(put(full.filter(v => !ex.has(v)), true));
+    for (let i = 0; i < G; i++) put([], true);
+    put(full, true);
+    for (let i = 0; i < H; i++) put([], true);
+  }
+  const end = p; tape[p++] = 1;
+  // System 3 → System 0: links vom Kopf 1↔2 tauschen
+  for (let i = 0; i < head; i++) if (tape[i]) tape[i] = 3 - tape[i];
+  return { tape: tape.subarray(0, p), head, bagStart, ruleStart, end, n, N, note,
+           params: { f, G, H, U, L, m, rnd, scans, s4steps: chk.steps, smithLeft }, refReads: ref.reads.slice(0, N), events: run5.events };
+}
+
+function smith23TmText(B, rulesTxt) {
+  const sym = 'abc'; let s = '';
+  const CH = 1 << 16;
+  const parts = [];
+  for (let i = 0; i < B.tape.length; i += CH) {
+    let t = ''; const e = Math.min(B.tape.length, i + CH);
+    for (let j = i; j < e; j++) t += sym[B.tape[j]];
+    parts.push(t);
+  }
+  const P = B.params;
+  const head =
+    `# Wolframs (2,3)-Turingmaschine (2 Zustände, 3 Symbole) – Export aus CTS2Rule110\n` +
+    `# Universell nach Alex Smith (2007): CTS → System 5 → System 4 → System 3/0\n` +
+    `# Symbole: a=0, b=1, c=2 (a = leeres Feld); Zustände: 0=A, 1=B\n` +
+    `# CTS: ${rulesTxt}\n` +
+    `# Nachgerechnet werden ${B.n} CTS-Schritte (${B.N} Schritte des verdoppelten CTS).` + (B.note ? ' ' + B.note : '') + `\n` +
+    `# Parameter: f=${P.f}, Blocklänge ${P.L}, Mengen bis ${P.U}, ${P.scans} Scans bis zum Ende.\n` +
+    `# Band ${B.tape.length} Zellen; Kopf startet in Zustand A auf Position ${B.head}.\n` +
+    (P.smithLeft
+      ? `# Linker Rand wie bei Smith (Kopf auf der ersten 0, Zelle 0); der Sack beginnt bei ${B.bagStart}.\n`
+      : `# Links davon liegt der Randbereich (je Scan wird eine 0 verbraucht), rechts der Sack ab ${B.bagStart}\n`) +
+    `# und die Regelblöcke. Ende der Emulation: Kopf erreicht Position ${B.end} (danach rechnet die\n` +
+    `# Maschine sinnlos weiter, sie hat keinen Haltezustand).\n` +
+    `# Zurücklesen: Regelblock k (Start s_k) wird erstmals im Scan 2·e_k−1 betreten (Scan = Kopf\n` +
+    `# erreicht den Sack in Zustand B). Abstand e_(2i+1)−e_(2i) = 1 → Bit 0, = 2 → Bit 1 (gelesenes CTS-Bit).\n` +
+    `# Regelblock-Starts (Positionen, nur jeder 2. Block gehört zu einem Originalschritt):\n` +
+    `# ${B.ruleStart.join(' ')}\n`;
+  return head + `(0,${B.head})\n(` + parts.join('') + `)\n${W23_RULES}\n`;
+}
+
+// (2,3)-Maschine laufen lassen, Scans zählen und erste Betretungen der Regelblöcke messen.
+// Zeitscheiben, abbrechbar. Liefert gelesene Bits des verdoppelten CTS.
+function createSmith23Check(B) {
+  const PAD = 1 << 16, n = B.tape.length;
+  const t = new Uint8Array(n + 2 * PAD); t.set(B.tape, PAD);
+  let h = B.head + PAD, s = 0, scans = 0, steps = 0, ri = 0;
+  const LB = B.bagStart + PAD, E = B.end + PAD, rs = B.ruleStart.map(x => x + PAD + 2);
+  const first = new Array(rs.length).fill(-1);
+  const job = { done: false, steps: 0, scans: 0, first, halted: false, err: null };
+  job.run = (budget) => {
+    let k = 0;
+    for (; k < budget; k++) {
+      if (h >= E) { job.done = true; job.halted = true; break; }
+      const c = t[h];
+      if (s === 0) {
+        if (c === 0) { t[h] = 1; h++; s = 1; if (h === LB) scans++; }
+        else { t[h] = 3 - c; h--; }
+      } else {
+        if (c === 0) { t[h] = 2; h--; s = 0; }
+        else if (c === 1) { t[h] = 2; h++; if (h === LB) scans++; }
+        else { t[h] = 0; h++; s = 0; }
+      }
+      while (ri < rs.length && h >= rs[ri]) { if (first[ri] < 0) first[ri] = scans; ri++; }
+      if (h < 1 || h >= t.length - 1) { job.done = true; job.err = 'Kopf verlässt den Speicher'; break; }
+    }
+    steps += k;
+    job.steps = steps; job.scans = scans;
+    return job;
+  };
+  job.decode = () => {
+    const e = first.map(x => x < 0 ? null : (x + 1) / 2), bits = [];
+    for (let i = 0; i + 1 < e.length; i += 2) {
+      if (e[i] === null || e[i + 1] === null) break;
+      const d = e[i + 1] - e[i]; bits.push(d === 1 ? 0 : d === 2 ? 1 : '?');
+    }
+    return bits;
+  };
+  return job;
+}
+// ── UI: (2,3)-Export und Prüfung
+const w23Status = document.getElementById('w23-status'), w23Out = document.getElementById('w23-out');
+const btnW23 = document.getElementById('btn-export-w23'), btnW23Check = document.getElementById('btn-check-w23');
+let w23Job = null;
+function showW23(msg, type = 'ok') { w23Status.textContent = msg; w23Status.className = 'status-bar status-' + type; w23Status.style.display = 'block'; }
+function w23Prepare() {
+  const raw = ctsInput.value.trim();
+  if (!raw) throw new Error('Kein CTS eingegeben (Feld „CTS → Rule 110“).');
+  const parsed = parseCTSForR110(raw);
+  const n = Math.max(1, Math.min(12, +document.getElementById('w23-steps').value || 2));
+  const B = buildSmith23(parsed.rules, parsed.init, n, document.getElementById('w23-left').value === 'smith');
+  const txt = `Start ${parsed.init.join('') || '∅'} · Regeln ${parsed.rules.map(r => r.join('') || '∅').join(' ')}`;
+  return { parsed, B, txt };
+}
+function w23Summary(P, B) {
+  const p = B.params;
+  return `${B.n} CTS-Schritt(e) · Rand ${p.smithLeft ? 'Smith' : 'kompakt'} · Band ${B.tape.length.toLocaleString('de')} Zellen · Blocklänge ${p.L} · f=${p.f} · ${p.scans} Scans` + (B.note ? ' · ' + B.note : '');
+}
+function w23CancelCheck() { w23Job = null; btnW23Check.textContent = '▶ Prüfen'; }
+btnW23.addEventListener('click', () => {
+  w23CancelCheck(); showW23('Baue Band…', 'info');
+  setTimeout(() => {
+    let P;
+    try { P = w23Prepare(); } catch (e) { showW23('✗ ' + e.message, 'err'); return; }
+    const text = smith23TmText(P.B, P.txt);
+    const blob = new Blob([text], { type: 'text/plain' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `wolfram23_smith_${P.B.n}schritte_${P.B.tape.length}c.tm`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    showW23('✓ (2,3)-Turingmaschine exportiert · ' + w23Summary(P, P.B), 'ok');
+  }, 10);
+});
+btnW23Check.addEventListener('click', () => {
+  if (w23Job) { w23CancelCheck(); showW23('Prüfung abgebrochen.', 'info'); return; }
+  showW23('Baue Band…', 'info');
+  setTimeout(() => {
+    let P;
+    try { P = w23Prepare(); } catch (e) { showW23('✗ ' + e.message, 'err'); return; }
+    const B = P.B, job = createSmith23Check(B), t0 = performance.now();
+    w23Job = job; btnW23Check.textContent = '■ Abbrechen';
+    w23Out.style.display = 'block';
+    const tick = () => {
+      if (w23Job !== job) return;
+      const ts = performance.now();
+      while (!job.done && performance.now() - ts < 40) job.run(2e6);
+      if (!job.done) {
+        showW23(`Rechne… ${job.steps.toLocaleString('de')} Schritte · Scan ${job.scans} von ${B.params.scans}`, 'info');
+        setTimeout(tick, 0); return;
+      }
+      w23CancelCheck();
+      const bits = job.decode(), orig = bits.filter((_, k) => k % 2 === 0), ref = B.refReads.filter((_, k) => k % 2 === 0);
+      const same = job.halted && orig.length === ref.length && orig.every((b, k) => b === ref[k]);
+      const L = [];
+      L.push(`(2,3)-Maschine: ${job.steps.toLocaleString('de')} Schritte, ${job.scans} Scans, ` +
+             (job.halted ? `Ende des kodierten Bereichs erreicht (Position ${B.end}).` : 'abgebrochen: ' + job.err));
+      L.push(`Zeit ${((performance.now() - t0) / 1000).toFixed(1)} s · ` + w23Summary(P, B));
+      L.push('');
+      L.push('Schritt  CTS-Referenz  aus der (2,3)-Maschine');
+      ref.forEach((b, k) => L.push(String(k + 1).padStart(5) + '        ' + b + '             ' + (orig[k] === undefined ? '–' : orig[k]) + (orig[k] === b ? '  ✓' : '  ✗')));
+      L.push('');
+      L.push(same ? '✓ Die (2,3)-Maschine liest dieselben CTS-Bits wie die Referenz.' : '✗ Abweichung zur Referenz!');
+      w23Out.textContent = L.join('\n');
+      showW23(same ? '✓ Prüfung bestanden' : '✗ Prüfung fehlgeschlagen', same ? 'ok' : 'err');
+    };
+    setTimeout(tick, 0);
+  }, 10);
+});
+
 // ── Rücklesen (Gleiter-Tracking), in Zeitscheiben, abbrechbar
 let lastPrep = null, rbJob = null;
 const rbBox = document.getElementById('rb-box'), rbOut = document.getElementById('rb-out');
