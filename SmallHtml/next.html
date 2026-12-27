@@ -186,7 +186,7 @@
       <h2><span class="mini"></span>SCSI-Laufwerke</h2>
       <div class="body">
         <table class="disks" id="diskTable"></table>
-        <p class="hint">Plattenabbilder (.img, .dd, .hd) und CD-ROM-Abbilder (.iso) einfach aufs Fenster ziehen oder hier laden. Änderungen bleiben im Speicher, bis du das Abbild sicherst.</p>
+        <p class="hint">Plattenabbilder (.img, .dd, .hd) und CD-ROM-Abbilder (.iso) einfach aufs Fenster ziehen oder hier laden, auch gepackt als .7z, .zip oder .gz. Archive werden erst beim Einschalten entpackt. Änderungen bleiben im Speicher, bis du das Abbild sicherst.</p>
       </div>
     </section>
 
@@ -237,10 +237,11 @@
           <li><kbd>p</kbd> ändert die NVRAM-Einstellungen, <kbd>e</kbd> und <kbd>m</kbd> untersuchen den Speicher</li>
         </ul>
         <h3>NeXTSTEP starten</h3>
-        <p>Lege ein Plattenabbild mit installiertem NeXTSTEP auf SCSI-ID 0 und wähle „Start von: SCSI-Platte“ oder tippe <kbd>b sd</kbd>. Erprobt ist das Abbild „NeXTSTEP 3.0 HD Image“ von WinWorld (NS30_2GB.dd): Nach etwa 80 Sekunden Emulationszeit erscheint der Willkommensbildschirm, mit „volle Geschwindigkeit“ geht es deutlich schneller.</p>
+        <p>Lege ein Plattenabbild mit installiertem NeXTSTEP auf SCSI-ID 0 und wähle „Start von: SCSI-Platte“ oder tippe <kbd>b sd</kbd>. Erprobt ist das Abbild „NeXTSTEP 3.0 HD Image“ von WinWorld (NS30_2GB.dd) und „NeXTSTEP 3.1 HD Image“ (NS31_68k_2GB.dd), auch direkt als .7z: Nach etwa 80 Sekunden Emulationszeit erscheint der Willkommensbildschirm, mit „volle Geschwindigkeit“ geht es deutlich schneller.</p>
         <p>Die Maus braucht den Mausfang: Klick ins Bild, <kbd>Esc</kbd> gibt sie wieder frei. NeXTSTEP beschleunigt schnelle Bewegungen wie bei der echten NeXT-Maus. Zum Ausschalten <kbd>F10</kbd> drücken und im Dialog bestätigen. Änderungen an der Platte bleiben nur erhalten, wenn du das Abbild mit „Sichern“ speicherst.</p>
         <h3>Zustand sichern</h3>
         <p>„Als HTML-Seite sichern“ speichert die ganze Werkbank samt Arbeitsspeicher, Bildschirm, CPU- und Gerätezustand und allen eingelegten Platten in eine einzige HTML-Datei. Öffnest du sie später, läuft die NeXT genau an dieser Stelle weiter – auch ohne Internet. Leere Plattenbereiche werden nicht mitgespeichert und alles wird gepackt: Die 2-GB-Platte von NeXTSTEP 3.0 wird so zu rund 45 MB.</p>
+        <p>Kleiner geht es ausgeschaltet: Lege ein Archiv (.7z, .zip, .gz) ein und klicke vor dem Einschalten auf „Als HTML-Seite sichern“. Die Seite enthält dann nur das gepackte Archiv; beim Öffnen liegt es im Laufwerk, und erst „Einschalten“ entpackt es und startet.</p>
         <p>„Zustand sichern“ legt dasselbe als kleinere .nxsnap-Datei ab, die du mit „Zustand laden“ wieder einspielst.</p>
         <h3>Tasten</h3>
         <ul>
@@ -18106,17 +18107,19 @@ const NXSnap = (function () {
 
   // m: Maschine, disks: [{target, name, type, dirty, data}], ui: beliebiges JSON
   async function build(m, disks, ui, onProgress) {
-    const { state, mem } = m.saveState();
+    // m = null: Maschine ist aus, nur Laufwerke und Einstellungen sichern
+    const { state, mem } = m ? m.saveState() : { state: null, mem: null };
     const head = {
       state, ui,
-      mem: { ram: mem.ram.length, vram: mem.vram.length, io: mem.io.length, rom: mem.rom.length },
-      disks: disks.map((d) => ({ target: d.target, name: d.name, type: d.type, dirty: !!d.dirty, size: d.data.length })),
+      off: !m,
+      mem: mem && { ram: mem.ram.length, vram: mem.vram.length, io: mem.io.length, rom: mem.rom.length },
+      disks: disks.map((d) => ({ target: d.target, name: d.name, type: d.type, dirty: !!d.dirty, packed: !!d.packed, size: d.data.length })),
       saved: new Date().toISOString()
     };
     const parts = [enc.encode(MAGIC)];
     const hj = enc.encode(JSON.stringify(head));
     parts.push(u32be(hj.length), hj);
-    for (const k of ['ram', 'vram', 'io', 'rom']) sparseParts(mem[k], parts);
+    if (mem) for (const k of ['ram', 'vram', 'io', 'rom']) sparseParts(mem[k], parts);
     for (const d of disks) sparseParts(d.data, parts);
     return compress(parts, onProgress);
   }
@@ -18154,7 +18157,7 @@ const NXSnap = (function () {
     if (magic !== MAGIC) throw new Error('Das ist kein Zustandsabbild der NeXT-Werkbank.');
     const head = JSON.parse(dec.decode(await rd.bytes(await rd.u32())));
     const mem = {};
-    for (const k of ['ram', 'vram', 'io', 'rom']) { mem[k] = new Uint8Array(head.mem[k]); await readSparse(rd, mem[k]); }
+    if (head.mem) for (const k of ['ram', 'vram', 'io', 'rom']) { mem[k] = new Uint8Array(head.mem[k]); await readSparse(rd, mem[k]); }
     const disks = [];
     let di = 0;
     for (const d of head.disks) {
@@ -18196,6 +18199,386 @@ const NXSnap = (function () {
   return { build, read, b64chunks, streamFromB64, streamFromBytes, usedBlocks, BS };
 })();
 
+
+// ---- archive.js
+// ===================================================================
+//  Archive lesen: 7z (LZMA, LZMA2, unkomprimiert), zip und gz
+//  Die Funktion ist in sich geschlossen, damit sie auch im Worker läuft.
+// ===================================================================
+function NXArchive() {
+  'use strict';
+  const utf8 = new TextDecoder(), utf16 = new TextDecoder('utf-16le');
+  const fail = (t) => { throw new Error(t); };
+
+  function kind(b) {
+    if (b.length > 32 && b[0] === 0x37 && b[1] === 0x7A && b[2] === 0xBC && b[3] === 0xAF && b[4] === 0x27 && b[5] === 0x1C) return '7z';
+    if (b.length > 22 && b[0] === 0x50 && b[1] === 0x4B && b[2] === 3 && b[3] === 4) return 'zip';
+    if (b.length > 18 && b[0] === 0x1F && b[1] === 0x8B && b[2] === 8) return 'gz';
+    return null;
+  }
+
+  // ---------------------------------------------------------------- CRC-32 (vier Bytes je Schritt)
+  const T = new Int32Array(1024);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0xEDB88320 : c >>> 1; T[n] = c; }
+  for (let n = 0; n < 256; n++) for (let k = 1; k < 4; k++) { const p = T[(k - 1) * 256 + n]; T[k * 256 + n] = (p >>> 8) ^ T[p & 255]; }
+  function crc32(u) {
+    let c = -1, i = 0; const n = u.length - 3;
+    for (; i < n; i += 4) {
+      c ^= u[i] | (u[i + 1] << 8) | (u[i + 2] << 16) | (u[i + 3] << 24);
+      c = T[768 + (c & 255)] ^ T[512 + ((c >>> 8) & 255)] ^ T[256 + ((c >>> 16) & 255)] ^ T[c >>> 24];
+    }
+    for (; i < u.length; i++) c = (c >>> 8) ^ T[(c ^ u[i]) & 255];
+    return (c ^ -1) >>> 0;
+  }
+
+  // ---------------------------------------------------------------- LZMA / LZMA2
+  // src: gepackte Bytes, need: so viele Bytes entpacken, sink(stück): Ausgabe
+  function lzma(src, props, need, isV2, sink) {
+    let lc = 0, lp = 0, pb = 0, dictSize;
+    if (isV2) { const b = props[0]; dictSize = b >= 40 ? 0xFFFFFFFF : (2 | (b & 1)) * Math.pow(2, (b >> 1) + 11); }
+    else dictSize = (props[1] | (props[2] << 8) | (props[3] << 16) | (props[4] << 24)) >>> 0;
+    function setProps(d) { if (d >= 225) fail('Das Archiv ist beschädigt (LZMA-Kopf).'); lc = d % 9; d = (d / 9) | 0; lp = d % 5; pb = (d / 5) | 0; }
+    const D = new Uint8Array(Math.max(4096, Math.min(dictSize, need)));
+    const dl = D.length;
+    let dp = 0, flushed = 0, total = 0, pos = 0;
+    const flush = () => { if (dp > flushed) sink(D.subarray(flushed, dp)); if (dp === dl) dp = 0; flushed = dp; };
+
+    // Wahrscheinlichkeiten: alles in einem Feld
+    const IS_MATCH = 0, IS_REP = 192, REP_G0 = 204, REP_G1 = 216, REP_G2 = 228, REP0_LONG = 240, POS_SLOT = 432, SPEC = 688,
+      ALIGN = 816, LEN = 832, REPLEN = LEN + 514, LIT = REPLEN + 514;      // Länge: 2 Wahlbits, 16·8 kurz, 16·8 mittel, 256 lang
+    let P = new Uint16Array(LIT + 0x300);
+    const S = new Uint32Array(2);                                          // Bereich und Code des Arithmetikdecoders
+    let state = 0, r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+    function resetState() {
+      const n = LIT + (0x300 << (lc + lp));
+      if (P.length !== n) P = new Uint16Array(n);
+      P.fill(1024); state = r0 = r1 = r2 = r3 = 0;
+    }
+    function initRc() {
+      if (src[pos] !== 0) fail('Das Archiv ist beschädigt (LZMA-Daten).');
+      S[0] = 0xFFFFFFFF; S[1] = (src[pos + 1] << 24) | (src[pos + 2] << 16) | (src[pos + 3] << 8) | src[pos + 4]; pos += 5;
+    }
+    function bit(i) {
+      const p = P[i], r = S[0], bound = (r >>> 11) * p, c = S[1];
+      let nr, b;
+      if (c < bound) { nr = bound; P[i] = p + ((2048 - p) >> 5); b = 0; if (nr < 0x1000000) { S[0] = nr << 8; S[1] = (c << 8) | src[pos++]; } else S[0] = nr; }
+      else { nr = r - bound; const nc = c - bound; P[i] = p - (p >> 5); b = 1; if (nr < 0x1000000) { S[0] = nr << 8; S[1] = (nc << 8) | src[pos++]; } else { S[0] = nr; S[1] = nc; } }
+      return b;
+    }
+    function tree(base, n) { let m = 1; for (let i = 0; i < n; i++) m = (m << 1) | bit(base + m); return m - (1 << n); }
+    function rtree(base, n) { let m = 1, v = 0; for (let i = 0; i < n; i++) { const b = bit(base + m); m = (m << 1) | b; v |= b << i; } return v; }
+    function direct(n) {
+      let v = 0;
+      while (n-- > 0) {
+        const r = S[0] >>> 1; let c = S[1], b = 0;
+        if (c >= r) { c -= r; b = 1; }
+        v = (v << 1) | b;
+        if (r < 0x1000000) { S[0] = r << 8; S[1] = (c << 8) | src[pos++]; } else { S[0] = r; S[1] = c; }
+      }
+      return v;
+    }
+    function length(base, ps) {
+      if (!bit(base)) return tree(base + 2 + ps * 8, 3);
+      if (!bit(base + 1)) return 8 + tree(base + 130 + ps * 8, 3);
+      return 16 + tree(base + 258, 8);
+    }
+    function decode(n) {                                                   // n Bytes erzeugen
+      const lpM = (1 << lp) - 1, pbM = (1 << pb) - 1;
+      while (n > 0) {
+        if (pos > src.length + 8) fail('Das Archiv ist unvollständig.');
+        const ps = total & pbM;
+        if (!bit(IS_MATCH + state * 16 + ps)) {
+          const prev = total ? D[dp ? dp - 1 : dl - 1] : 0;
+          const pr = LIT + 0x300 * (((total & lpM) << lc) + (prev >> (8 - lc)));
+          let s = 1;
+          if (state >= 7) {
+            let q = dp - r0 - 1; if (q < 0) q += dl;
+            let mb = D[q];
+            do { const k = (mb >> 7) & 1; mb <<= 1; const b = bit(pr + ((1 + k) << 8) + s); s = (s << 1) | b; if (k !== b) break; } while (s < 256);
+          }
+          while (s < 256) s = (s << 1) | bit(pr + s);
+          D[dp++] = s; total++; n--; if (dp === dl) flush();
+          state = state < 4 ? 0 : state < 10 ? state - 3 : state - 6;
+          continue;
+        }
+        let len;
+        if (bit(IS_REP + state)) {
+          if (!bit(REP_G0 + state)) {
+            if (!bit(REP0_LONG + state * 16 + ps)) {
+              state = state < 7 ? 9 : 11;
+              let q = dp - r0 - 1; if (q < 0) q += dl;
+              D[dp++] = D[q]; total++; n--; if (dp === dl) flush();
+              continue;
+            }
+          } else {
+            let d;
+            if (!bit(REP_G1 + state)) d = r1;
+            else { if (!bit(REP_G2 + state)) d = r2; else { d = r3; r3 = r2; } r2 = r1; }
+            r1 = r0; r0 = d;
+          }
+          len = length(REPLEN, ps); state = state < 7 ? 8 : 11;
+        } else {
+          r3 = r2; r2 = r1; r1 = r0;
+          len = length(LEN, ps); state = state < 7 ? 7 : 10;
+          const slot = tree(POS_SLOT + (len < 4 ? len : 3) * 64, 6);
+          if (slot < 4) r0 = slot;
+          else {
+            const nb = (slot >> 1) - 1; let d = (2 | (slot & 1)) << nb;
+            if (slot < 14) d += rtree(SPEC + d - slot, nb);
+            else d = ((d >>> 0) + direct(nb - 4) * 16 + rtree(ALIGN, 4)) >>> 0;
+            if (d === 0xFFFFFFFF) fail('Das Archiv endet zu früh.');
+            r0 = d;
+          }
+        }
+        if (r0 >= total || r0 >= dl) fail('Das Archiv ist beschädigt (LZMA-Abstand).');
+        len += 2; if (len > n) len = n;
+        n -= len; total += len;
+        let q = dp - r0 - 1; if (q < 0) q += dl;
+        if (dp + len < dl && q + len < dl) {
+          if (len > 24 && r0 === 0) { D.fill(D[q], dp, dp + len); dp += len; }
+          else if (len > 48 && r0 >= len) { D.copyWithin(dp, q, q + len); dp += len; }
+          else for (const e = dp + len; dp < e;) D[dp++] = D[q++]; }
+        else while (len-- > 0) { D[dp++] = D[q++]; if (q === dl) q = 0; if (dp === dl) flush(); }
+      }
+    }
+    if (!isV2) { setProps(props[0]); resetState(); initRc(); decode(need); }
+    else while (total < need) {
+      const c = src[pos++];
+      if (c === undefined || c === 0) fail('Das Archiv endet zu früh.');
+      if (c < 0x80) {
+        if (c > 2) fail('Das Archiv ist beschädigt (LZMA2).');
+        let n = Math.min(((src[pos] << 8) | src[pos + 1]) + 1, need - total); pos += 2;
+        while (n > 0) { const k = Math.min(n, dl - dp); D.set(src.subarray(pos, pos + k), dp); pos += k; dp += k; total += k; n -= k; if (dp === dl) flush(); }
+      } else {
+        const un = (((c & 31) << 16) | (src[pos] << 8) | src[pos + 1]) + 1, pk = ((src[pos + 2] << 8) | src[pos + 3]) + 1; pos += 4;
+        const mode = (c >> 5) & 3;
+        if (mode >= 2) setProps(src[pos++]);
+        if (mode >= 1) resetState();
+        const end = pos + pk; initRc(); decode(Math.min(un, need - total)); pos = end;
+      }
+    }
+    flush();
+  }
+
+  // ---------------------------------------------------------------- 7z-Verzeichnis
+  function u32le(b, o) { return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0; }
+  function u64le(b, o) { return u32le(b, o) + u32le(b, o + 4) * 4294967296; }
+  // Sprungadressen-Filter BCJ (x86) rückgängig machen
+  function x86Filter(sink) {
+    const OK = [1, 1, 1, 0, 1, 0, 0, 0], NR = [0, 1, 2, 2, 3, 3, 3, 3], ms = (v) => v === 0 || v === 255;
+    let rest = new Uint8Array(0), now = 0, mask = 0, prev = -5;
+    function push(c) {
+      const u = new Uint8Array(rest.length + c.length); u.set(rest); u.set(c, rest.length);
+      let i = 0;
+      if (now - prev > 5) prev = now - 5;
+      while (i + 5 <= u.length) {
+        if ((u[i] & 0xFE) !== 0xE8) { i++; continue; }
+        const d = now + i - prev; prev = now + i;
+        if (d > 5) mask = 0; else for (let k = 0; k < d; k++) mask = (mask & 0x77) << 1;
+        const t = u[i + 4];
+        if (ms(t) && OK[(mask >> 1) & 7] && (mask >> 1) < 16) {
+          let v = u32le(u, i + 1), w;
+          for (;;) {
+            w = (v - (now + i + 5)) >>> 0;
+            if (mask === 0) break;
+            const n = NR[mask >> 1];
+            if (!ms((w >>> (24 - n * 8)) & 255)) break;
+            v = (w ^ (Math.pow(2, 32 - n * 8) - 1)) >>> 0;
+          }
+          u[i + 1] = w; u[i + 2] = w >>> 8; u[i + 3] = w >>> 16; u[i + 4] = w & 0x1000000 ? 255 : 0;
+          i += 5; mask = 0;
+        } else { i++; mask |= 1; if (ms(t)) mask |= 0x10; }
+      }
+      now += i; if (i) sink(u.subarray(0, i)); rest = u.slice(i);
+    }
+    return { push, end: () => { if (rest.length) sink(rest); } };
+  }
+  function unpackFolder(b, f, need, sink) {
+    if (f.nout === 2 && f.npack === 1 && f.coders.length === 2 && f.coders.some((c) => c.id === '03030103')) {
+      const z = x86Filter(sink), n = Math.min(f.size, need + 16);          // etwas Vorlauf für die letzten Bytes
+      unpackFolder(b, { coders: f.coders.filter((c) => c.id !== '03030103'), packPos: f.packPos, packSize: f.packSize }, n, z.push);
+      z.end(); return;
+    }
+    if (f.coders.length !== 1) fail('Dieses 7z-Verfahren kann die Werkbank nicht (Filter). Bitte vorher entpacken.');
+    const c = f.coders[0], src = b.subarray(f.packPos, f.packPos + f.packSize);
+    if (c.id === '00') { for (let o = 0; o < need; o += 1 << 24) sink(src.subarray(o, Math.min(need, o + (1 << 24)))); }
+    else if (c.id === '030101') lzma(src, c.props, need, false, sink);
+    else if (c.id === '21') lzma(src, c.props, need, true, sink);
+    else if (c.id === '06f10701') fail('Das Archiv ist mit einem Kennwort verschlüsselt. Bitte vorher entpacken.');
+    else fail('Dieses 7z-Verfahren (' + c.id + ') kann die Werkbank nicht, nur LZMA und LZMA2. Bitte vorher entpacken.');
+  }
+  function list7z(b) {
+    let h = b.subarray(32 + u64le(b, 12), 32 + u64le(b, 12) + u64le(b, 20)), p = 0;
+    if (!h.length || 32 + u64le(b, 12) + u64le(b, 20) > b.length) fail('Das 7z-Archiv ist unvollständig.');
+    const byte = () => { if (p >= h.length) fail('Das 7z-Verzeichnis ist beschädigt.'); return h[p++]; };
+    const num = () => {
+      const first = byte(); let mask = 0x80, v = 0;
+      for (let i = 0; i < 8; i++) { if (!(first & mask)) return v + (first & (mask - 1)) * Math.pow(2, 8 * i); v += byte() * Math.pow(2, 8 * i); mask >>= 1; }
+      return v;
+    };
+    const bits = (n) => { const r = []; let x = 0, m = 0; for (let i = 0; i < n; i++) { if (!m) { x = byte(); m = 0x80; } r.push(!!(x & m)); m >>= 1; } return r; };
+    const digests = (n) => { const def = byte() ? new Array(n).fill(true) : bits(n); return def.map((d) => { if (!d) return undefined; const v = u32le(h, p); p += 4; return v; }); };
+    function streams() {
+      let packPos = 0, packSizes = [], folders = [], t;
+      while ((t = byte()) !== 0) {
+        if (t === 6) {
+          packPos = 32 + num(); const n = num();
+          while ((t = byte()) !== 0) { if (t === 9) for (let i = 0; i < n; i++) packSizes.push(num()); else if (t === 10) digests(n); else fail('Unbekanntes 7z-Verzeichnis.'); }
+        } else if (t === 7) {
+          if (byte() !== 11) fail('Unbekanntes 7z-Verzeichnis.');
+          const n = num(); if (byte()) fail('Unbekanntes 7z-Verzeichnis.');
+          for (let i = 0; i < n; i++) {
+            const f = { coders: [], sizes: [], crc: undefined, subs: null }; let nin = 0, nout = 0;
+            for (let k = num(); k > 0; k--) {
+              const fl = byte(); let id = ''; for (let j = fl & 15; j > 0; j--) id += byte().toString(16).padStart(2, '0');
+              const c = { id, props: null }; let a = 1, o = 1;
+              if (fl & 16) { a = num(); o = num(); }
+              if (fl & 32) { const m = num(); c.props = h.slice(p, p + m); p += m; }
+              nin += a; nout += o; f.coders.push(c);
+            }
+            const bound = [];
+            for (let k = 1; k < nout; k++) { num(); bound.push(num()); }
+            f.npack = nin - (nout - 1); if (f.npack > 1) for (let k = 0; k < f.npack; k++) num();
+            f.nout = nout; f.mainOut = 0; while (bound.includes(f.mainOut)) f.mainOut++;
+            folders.push(f);
+          }
+          if (byte() !== 12) fail('Unbekanntes 7z-Verzeichnis.');
+          for (const f of folders) { for (let k = 0; k < f.nout; k++) f.sizes.push(num()); f.size = f.sizes[f.mainOut]; }
+          while ((t = byte()) !== 0) { if (t === 10) digests(n).forEach((c, i) => { folders[i].crc = c; }); else fail('Unbekanntes 7z-Verzeichnis.'); }
+        } else if (t === 8) {
+          for (const f of folders) f.nsub = 1;
+          t = byte();
+          if (t === 13) { for (const f of folders) f.nsub = num(); t = byte(); }
+          for (const f of folders) { f.subs = []; let rest = f.size; for (let k = 0; k < f.nsub; k++) { const s = k < f.nsub - 1 ? (t === 9 ? num() : 0) : rest; rest -= s; f.subs.push({ size: s, crc: undefined }); } }
+          if (t === 9) t = byte();
+          for (; t !== 0; t = byte()) {
+            if (t !== 10) fail('Unbekanntes 7z-Verzeichnis.');
+            const open = []; for (const f of folders) { if (f.nsub === 1 && f.crc !== undefined) f.subs[0].crc = f.crc; else open.push(...f.subs); }
+            digests(open.length).forEach((c, i) => { open[i].crc = c; });
+          }
+        } else fail('Unbekanntes 7z-Verzeichnis.');
+      }
+      let o = packPos, k = 0;
+      for (const f of folders) { f.packPos = o; f.packSize = packSizes[k]; for (let i = 0; i < f.npack; i++) o += packSizes[k++]; if (!f.subs) f.subs = [{ size: f.size, crc: f.crc }]; }
+      return folders;
+    }
+    let t = byte();
+    while (t === 0x17) {
+      const f = streams()[0], out = new Uint8Array(f.size); let o = 0;
+      unpackFolder(b, f, f.size, (c) => { out.set(c, o); o += c.length; });
+      h = out; p = 0; t = byte();
+    }
+    if (t !== 1) fail('Unbekanntes 7z-Verzeichnis.');
+    let folders = [], names = [], empty = [], nf = 0;
+    while ((t = byte()) !== 0) {
+      if (t === 4) folders = streams();
+      else if (t === 5) {
+        nf = num();
+        while ((t = byte()) !== 0) {
+          const n = num(), e = p + n;
+          if (t === 14) empty = bits(nf);
+          else if (t === 17) { if (byte()) fail('Unbekanntes 7z-Verzeichnis.'); names = utf16.decode(h.slice(p, e)).split('\0'); }
+          p = e;
+        }
+      } else fail('Unbekanntes 7z-Verzeichnis.');
+    }
+    const out = []; let fi = 0, si = 0, off = 0;
+    for (let i = 0; i < nf; i++) {
+      if (empty[i]) continue;
+      while (fi < folders.length && si >= folders[fi].subs.length) { fi++; si = 0; off = 0; }
+      if (fi >= folders.length) break;
+      const s = folders[fi].subs[si++];
+      out.push({ name: names[i] || 'datei' + i, size: s.size, crc: s.crc, folder: folders[fi], off });
+      off += s.size;
+    }
+    return out;
+  }
+
+  // ---------------------------------------------------------------- zip-Verzeichnis
+  function listZip(b) {
+    const u16 = (o) => b[o] | (b[o + 1] << 8);
+    let e = b.length - 22; while (e >= 0 && u32le(b, e) !== 0x06054B50) e--;
+    if (e < 0) fail('Das zip-Archiv ist unvollständig.');
+    const out = []; let o = u32le(b, e + 16);
+    for (let i = u16(e + 10); i > 0; i--) {
+      if (u32le(b, o) !== 0x02014B50) fail('Das zip-Verzeichnis ist beschädigt.');
+      const nl = u16(o + 28);
+      out.push({ name: utf8.decode(b.slice(o + 46, o + 46 + nl)), size: u32le(b, o + 24), crc: u32le(b, o + 16), method: u16(o + 10), flags: u16(o + 8), psize: u32le(b, o + 20), lho: u32le(b, o + 42) });
+      o += 46 + nl + u16(o + 30) + u16(o + 32);
+    }
+    return out;
+  }
+  async function inflate(src, fmt, size, onProgress) {
+    const out = new Uint8Array(size); let o = 0;
+    const rd = new ReadableStream({ start(c) { c.enqueue(src); c.close(); } }).pipeThrough(new DecompressionStream(fmt)).getReader();
+    for (;;) { const { value, done } = await rd.read(); if (done) break; if (o + value.length > size) fail('Das Archiv ist beschädigt (Größe).'); out.set(value, o); o += value.length; if (onProgress) onProgress(o / size); }
+    if (o !== size) fail('Das Archiv ist unvollständig.');
+    return out;
+  }
+
+  // ---------------------------------------------------------------- Plattenabbilder heraussuchen
+  function entries(b, archName) {
+    const k = kind(b); if (!k) fail('Das ist kein lesbares 7z-, zip- oder gz-Archiv.');
+    if (k === '7z') return list7z(b);
+    if (k === 'zip') return listZip(b);
+    return [{ name: String(archName || 'platte.gz').replace(/\.gz$/i, ''), size: u32le(b, b.length - 4), gz: true }];
+  }
+  function images(b, archName) {
+    const all = entries(b, archName), r = [];
+    for (const e of all) {
+      const base = e.name.split(/[\\/]/).pop();
+      const type = /\.(img|dd|hd|dsk|raw)$/i.test(base) ? 'hd' : /\.(iso|cdr|toast)$/i.test(base) ? 'cd' : e.gz ? 'hd' : null;
+      if (type && e.size > 0) r.push({ name: base, size: e.size, type, e });
+    }
+    return r;
+  }
+  function list(b, archName) { return images(b, archName).map((x) => ({ name: x.name, size: x.size, type: x.type })); }
+  async function extract(b, archName, onProgress) {
+    const im = images(b, archName), res = [], sum = im.reduce((a, x) => a + x.size, 0); let done = 0;
+    const prog = (n) => { if (onProgress) onProgress(Math.min(1, n / sum)); };
+    for (const x of im) {
+      const e = x.e; let data;
+      if (e.folder) {
+        data = new Uint8Array(e.size); let at = 0;
+        unpackFolder(b, e.folder, e.off + e.size, (c) => {
+          const over = at + c.length - e.off - e.size; if (over > 0) c = c.subarray(0, Math.max(0, c.length - over));
+          const s = Math.max(0, e.off - at); if (s < c.length) data.set(s ? c.subarray(s) : c, at + s - e.off);
+          at += c.length; prog(done + Math.max(0, at - e.off));
+        });
+      } else if (e.gz) data = await inflate(b, 'gzip', e.size, (f) => prog(done + f * e.size));
+      else {
+        if (e.flags & 1) fail('Das Archiv ist mit einem Kennwort verschlüsselt. Bitte vorher entpacken.');
+        const s = e.lho + 30 + (b[e.lho + 26] | (b[e.lho + 27] << 8)) + (b[e.lho + 28] | (b[e.lho + 29] << 8)), src = b.subarray(s, s + e.psize);
+        if (e.method === 0) data = src.slice();
+        else if (e.method === 8) data = await inflate(src, 'deflate-raw', e.size, (f) => prog(done + f * e.size));
+        else fail('Dieses zip-Verfahren kann die Werkbank nicht. Bitte vorher entpacken.');
+      }
+      if (e.crc !== undefined && crc32(data) !== e.crc) fail('Prüfsumme von ' + x.name + ' stimmt nicht, das Archiv ist beschädigt.');
+      done += e.size; res.push({ name: x.name, type: x.type, data });
+    }
+    return res;
+  }
+  return { kind, list, extract };
+}
+const NXArch = (() => {
+  const A = NXArchive();
+  // Entpacken im Worker, damit die Seite bedienbar bleibt; ohne Worker direkt
+  function extract(bytes, name, onProgress) {
+    return new Promise((ok, bad) => {
+      let w, url;
+      const direct = () => A.extract(bytes, name, onProgress).then(ok, bad);
+      const end = () => { w.terminate(); URL.revokeObjectURL(url); };
+      try {
+        url = URL.createObjectURL(new Blob(['const A=(' + NXArchive + ')();onmessage=async(e)=>{let l=-1;try{const r=await A.extract(e.data.b,e.data.n,(f)=>{const p=Math.floor(f*100);if(p!==l){l=p;postMessage({p:f});}});postMessage({r},r.map((x)=>x.data.buffer));}catch(x){postMessage({err:x.message});}};'], { type: 'text/javascript' }));
+        w = new Worker(url);
+      } catch (e) { direct(); return; }
+      w.onmessage = (e) => { const d = e.data; if (d.p !== undefined) { if (onProgress) onProgress(d.p); return; } end(); if (d.r) ok(d.r); else bad(new Error(d.err)); };
+      w.onerror = (e) => { e.preventDefault(); end(); direct(); };
+      w.postMessage({ b: bytes, n: name });
+    });
+  }
+  return { kind: A.kind, list: A.list, extract };
+})();
 
 // ---- tests.js
 // ===================================================================
@@ -18505,6 +18888,19 @@ async function runSelfTests(romBytes, report) {
   }
   await pause();
 
+  // ---------------------------------------------- 5c. Archiv
+  {
+    const u8 = (s) => { const b = atob(s), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; };
+    let ok = false, info = '';
+    try {
+      const r = await NXArch.extract(u8('N3q8ryccAAQa9x0ngQIAAAAAAAAVAAAAAAAAAFsdvNDhAAkCAl0AKhlKZ28K+df/wxr1r9ln+3Y3u+YRXgahF/XRWpLWw9mkXpzhKHg5c6OuvJM/uSf4LgVmFYFZBWw26weMOC51pl/IDMqLZGa85wxFgkVrMHv7L0g7s376tUw35BU4giZQFLMypKpQdMpnGWY9ZpyfKALunYsbB5LbM5xkV4/hdCkQnvQqr9YtkrBRXEXzPLfWwfjYtC7kGmNnz40Yp1oXeqz5FrzqnFh1713C/lBC0oedmRjBpTm2robxbAPZuG4DomDrZ/MsDxW2QTA9PvpXX7xH7XmhVh0pTNupvWcZL/nY+/FH3Hk45cdYJI/LwzBSbmeijtBhZ7z2JkPcANZUO27b81b2TySaOp00tEJyBpu6gCB1jIyrhwqe/pLJ8vSQQ0L1em+Wmf+n9WGcFjVrTBPGC92QthqlrQ2mXA3C2EVPuX9Ywidl3cphHr7/tC7KAOruV5TryXppWwxvboyRYQNfXlIeeUXV4nYP5Oamu5hlISklRSgvc+ObzS7yRXZej3USoNs1dFl6b6ikYvnhVUDmsDjifXtLibnU1Fted5Q93418J528qtAvehqotpQSoUhMTQNmOUrojIRprSrMf5VSoBKm4XU/P8Z12/68KYN7OPhnzX4f5bJeDddLZu1TUNIDw2g1+xQ9sFnhUf2T2onXU3HxIt3tlHTV/JWZRcANAADgAHgAb10AAIEzB64P1UMLC7nGZtqN8+3Q7hw39ZzhH5d6j1wI/MhiBH3bHKVvBhMozn4kO5toDO8ZLRRD/k9YNp9vSJMfJvfyquFkhOY6VKAeiKqhazr+/YQ7rehpDMdUoaQyalIafeBpRs4tRrgq2/QYAAAAABcGggoBCXcABwsBAAEhIQEYDHkAAA=='), 'test.7z');
+      ok = r.length === 1 && r[0].name === 'test.img' && r[0].data.length === 65536;
+      for (let i = 0; ok && i < 65536; i++) if (r[0].data[i] !== (i % 4096 < 900 ? (i * 31 + (i >> 8) * 7) & 255 : 0)) ok = false;
+    } catch (e) { info = e.message; }
+    res('Archiv: Plattenabbild aus 7z (LZMA2) entpackt', ok, info);
+  }
+  await pause();
+
   // ---------------------------------------------- 6. Zustandsabbild
   if (romBytes && romBytes.length === 0x10000 && typeof NXSnap !== 'undefined' && typeof CompressionStream !== 'undefined') {
     const mk = (o) => { const x = NeXTMachine(o); x.loadROM(romBytes); return x; };
@@ -18571,6 +18967,7 @@ async function runSelfTests(romBytes, report) {
     if (m.scsi) {
       m.scsi.onActivity = (tg, isWrite) => {
         diskLedUntil = performance.now() + 120;
+        if (isWrite && disks[tg]) disks[tg].archive = null;      // ab jetzt weicht die Platte vom Archiv ab
         if (isWrite && disks[tg] && !disks[tg].dirty) { disks[tg].dirty = true; dirtyPending = true; }
       };
       for (let i = 0; i < 7; i++) {
@@ -18587,8 +18984,39 @@ async function runSelfTests(romBytes, report) {
       m.markDirty();
     }
   }
-  function powerOn() {
+  // Archive (7z, zip, gz) liegen gepackt im Laufwerk und werden erst beim Einschalten entpackt
+  let unpacking = false;
+  function lockUi(on) {
+    unpacking = on;
+    for (const id of ['btnRun', 'btnReset', 'btnCold', 'btnSnapHtml', 'btnSnapSave', 'snapFile']) $(id).disabled = on;
+    renderDisks();
+  }
+  async function unpackDisks() {
+    lockUi(true);
+    try {
+      for (let i = 0; i < 7; i++) {
+        const d = disks[i]; if (!d || !d.packed) continue;
+        msg(d.name + ' wird entpackt …');
+        const r = await NXArch.extract(d.packed, d.name, (f) => { $('msg').textContent = d.name + ' wird entpackt … ' + Math.round(f * 100) + ' %'; });
+        r.forEach((x, k) => {
+          const at = k === 0 ? i : disks.findIndex((q) => !q);
+          if (at < 0) return;
+          disks[at] = { name: x.name, data: padDisk(x.data, x.type), type: x.type, dirty: false,
+            archive: r.length === 1 ? { name: d.name, bytes: d.packed } : null };
+          if (m && m.scsi) { m.scsi.ejectDisk(at, true); m.scsi.insertDisk(at, disks[at].data, x.type); }
+        });
+      }
+      return true;
+    } catch (e) {
+      console.error(e);
+      msg('Entpacken fehlgeschlagen: ' + (e instanceof RangeError || /allocation|memory/i.test(e.message) ? 'Der Browser hat nicht genug Speicher frei (' + e.message + ').' : e.message));
+      return false;
+    } finally { lockUi(false); }
+  }
+  async function powerOn() {
+    if (unpacking) return;
     if (!romBytes) { msg('Zuerst ein ROM laden: Rev_1.0_v41.BIN aus dem Emulator Previous.'); return; }
+    if (disks.some((d) => d && d.packed)) { m = null; if (!await unpackDisks()) return; }
     build();
     powered = true; running = true;
     $('btnRun').textContent = 'Anhalten';
@@ -18644,23 +19072,25 @@ async function runSelfTests(romBytes, report) {
       const tr = document.createElement('tr');
       const tdId = document.createElement('td'); tdId.className = 'id'; tdId.textContent = 'ID ' + i; tr.appendChild(tdId);
       const tdN = document.createElement('td'); tdN.className = 'name';
-      if (d) tdN.textContent = d.name + ' (' + (d.type === 'cd' ? 'CD-ROM, ' : '') + fmtSize(d.data.length) + (d.dirty ? ', geändert' : '') + ')';
+      if (d && d.packed) tdN.textContent = d.name + ' (gepackt, ' + fmtSize(d.packed.length) + ' → ' + d.inner.map((x) => x.name + ' ' + fmtSize(x.size)).join(', ') + ')';
+      else if (d) tdN.textContent = d.name + ' (' + (d.type === 'cd' ? 'CD-ROM, ' : '') + fmtSize(d.data.length) + (d.dirty ? ', geändert' : '') + ')';
       else { tdN.textContent = 'frei'; tdN.classList.add('empty'); }
       tr.appendChild(tdN);
       const tdB = document.createElement('td'); tdB.style.whiteSpace = 'nowrap';
       if (!d) {
-        tdB.appendChild(fileBtn('Platte', '.img,.dd,.hd,.dsk,.raw', (f, b) => insert(i, f.name, b, 'hd')));
-        tdB.appendChild(fileBtn('CD', '.iso,.cdr,.toast', (f, b) => insert(i, f.name, b, 'cd')));
+        tdB.appendChild(fileBtn('Platte', '.img,.dd,.hd,.dsk,.raw,.7z,.zip,.gz', (f, b) => insertAny(i, f.name, b, 'hd')));
+        tdB.appendChild(fileBtn('CD', '.iso,.cdr,.toast,.7z,.zip,.gz', (f, b) => insertAny(i, f.name, b, 'cd')));
         const nb = document.createElement('button'); nb.className = 'dbtn'; nb.textContent = 'Neu';
         nb.title = 'Leere Platte anlegen';
         nb.onclick = () => newDisk(i);
         tdB.appendChild(nb);
       } else {
         const sv = document.createElement('button'); sv.className = 'dbtn'; sv.textContent = 'Sichern';
-        sv.onclick = () => download(d.data, d.name); tdB.appendChild(sv);
+        sv.onclick = () => download(d.packed || d.data, d.name); tdB.appendChild(sv);
         const ej = document.createElement('button'); ej.className = 'dbtn'; ej.textContent = 'Auswerfen';
         ej.onclick = () => eject(i); tdB.appendChild(ej);
       }
+      if (unpacking) for (const e of tdB.querySelectorAll('button, input')) e.disabled = true;
       tr.appendChild(tdB);
       t.appendChild(tr);
     }
@@ -18672,8 +19102,35 @@ async function runSelfTests(romBytes, report) {
     l.appendChild(inp); return l;
   }
   function fmtSize(n) { return n >= 1 << 20 ? (n / 1048576).toFixed(n >= 100 << 20 ? 0 : 1) + ' MB' : Math.round(n / 1024) + ' KB'; }
+  function padDisk(data, type) {
+    if (type !== 'hd' || data.length % 512 === 0) return data;
+    const p = new Uint8Array(Math.ceil(data.length / 512) * 512); p.set(data); return p;
+  }
+  // Abbild oder Archiv einlegen
+  function insertAny(i, name, data, type) {
+    if (NXArch.kind(data) && !/\.(img|dd|hd|dsk|raw|iso|cdr|toast)$/i.test(name)) return insertArchive(i, name, data);
+    if (/\.(7z|zip|gz)$/i.test(name)) { msg(name + ' ist kein lesbares Archiv oder unvollständig.'); return; }
+    return insert(i, name, data, type);
+  }
+  async function insertArchive(i, name, bytes) {
+    let inner;
+    try { inner = NXArch.list(bytes, name); } catch (e) { msg(name + ': ' + e.message); return; }
+    if (!inner.length) { msg('In ' + name + ' steckt kein Plattenabbild (.img, .dd, .hd, .dsk, .raw, .iso).'); return; }
+    disks[i] = { name, packed: bytes, inner, data: null, type: inner[0].type, dirty: false };
+    if (inner[0].type === 'hd' && i === 0 && $('bootSel').value === 'rom') { $('bootSel').value = 'scsi'; applyBootSel(); }
+    renderDisks();
+    if (!powered) { msg(packedHint(i)); return; }
+    const was = running; running = false;
+    const ok = await unpackDisks();
+    if (!ok) { disks[i] = null; renderDisks(); }
+    running = was; lastT = performance.now(); cycAcc = 0;
+    if (ok) msg('Platte ' + disks[i].name + ' liegt auf SCSI-ID ' + i + '. Sie wird beim nächsten Reset erkannt – oder tippe am NeXT>-Prompt „b sd“.');
+  }
+  function packedHint(i) {
+    return disks[i].name + ' liegt gepackt auf SCSI-ID ' + i + '. „Einschalten“ entpackt und startet, „Als HTML-Seite sichern“ speichert die Seite mit dem gepackten Archiv.';
+  }
   function insert(i, name, data, type) {
-    if (type === 'hd' && data.length % 512) { const p = new Uint8Array(Math.ceil(data.length / 512) * 512); p.set(data); data = p; }
+    data = padDisk(data, type);
     disks[i] = { name, data, type, dirty: false };
     // Festplatte auf ID 0 bei Start vom ROM-Monitor: automatisch von der Platte starten
     let autoBoot = false;
@@ -18714,13 +19171,14 @@ async function runSelfTests(romBytes, report) {
   window.addEventListener('dragover', (e) => e.preventDefault());
   window.addEventListener('drop', async (e) => {
     e.preventDefault(); dragDepth = 0; document.body.classList.remove('drag');
-    for (const f of e.dataTransfer.files) {
+    if (unpacking) { msg('Bitte warten, bis das Entpacken fertig ist.'); return; }
+    for (const f of Array.from(e.dataTransfer.files)) {
       const b = new Uint8Array(await f.arrayBuffer());
       const n = f.name.toLowerCase();
       if ((b.length === 0x10000 || b.length === 0x20000) && /\.(bin|rom)$/.test(n)) { if (setRom(b, f.name)) msg('ROM geladen. Jetzt „Einschalten“.'); continue; }
       const free = disks.findIndex((d) => !d);
       if (free < 0) { msg('Alle SCSI-IDs sind belegt.'); return; }
-      insert(free, f.name, b, /\.(iso|cdr|toast)$/.test(n) ? 'cd' : 'hd');
+      await insertAny(free, f.name, b, /\.(iso|cdr|toast)$/.test(n) ? 'cd' : 'hd');
     }
   });
 
@@ -18992,16 +19450,21 @@ async function runSelfTests(romBytes, report) {
     if (u.term) { termBuf = u.term; termDirty = true; }
   }
   async function makeSnapshot() {
-    if (!powered) { msg('Die Maschine ist aus – es gibt keinen Zustand zu sichern.'); return null; }
-    if (snapBusy) return null;
+    if (snapBusy || unpacking) return null;
     snapBusy = true;
     const wasRunning = running; running = false;
     try {
       const ds = [];
-      for (let i = 0; i < 7; i++) if (disks[i]) ds.push({ target: i, name: disks[i].name, type: disks[i].type, dirty: disks[i].dirty, data: disks[i].data });
+      for (let i = 0; i < 7; i++) if (disks[i]) {
+        const d = disks[i];
+        // ausgeschaltet und unverändert: das kleine Archiv statt der entpackten Platte sichern
+        const a = d.packed ? { name: d.name, bytes: d.packed } : !powered ? d.archive : null;
+        ds.push(a ? { target: i, name: a.name, type: d.type, dirty: false, packed: true, data: a.bytes }
+          : { target: i, name: d.name, type: d.type, dirty: d.dirty, data: d.data });
+      }
       const u = uiState(); u.running = wasRunning;
       msg('Zustand wird gepackt …');
-      const out = await NXSnap.build(m, ds, u, (f) => { $('msg').textContent = 'Zustand wird gepackt … ' + Math.round(f * 100) + ' %'; });
+      const out = await NXSnap.build(powered ? m : null, ds, u, (f) => { $('msg').textContent = 'Zustand wird gepackt … ' + Math.round(f * 100) + ' %'; });
       return out;
     } finally {
       snapBusy = false;
@@ -19057,17 +19520,18 @@ async function runSelfTests(romBytes, report) {
     msg('Sichern fehlgeschlagen: ' + t);
   }
   $('btnSnapSave').onclick = async () => {
-    if (!powered) { msg('Die Maschine ist aus – es gibt keinen Zustand zu sichern.'); return; }
+    const off = !powered;
+    if (off && !disks.some((d) => d)) { msg('Die Maschine ist aus und kein Laufwerk ist belegt – es gibt nichts zu sichern.'); return; }
     try {
       let len = 0;
-      const r = await saveFile('next-zustand-' + stamp() + '.nxsnap', 'NeXT-Zustand', '.nxsnap', 'application/octet-stream', async () => {
+      const r = await saveFile((off ? 'next-start-' : 'next-zustand-') + stamp() + '.nxsnap', 'NeXT-Zustand', '.nxsnap', 'application/octet-stream', async () => {
         const data = await makeSnapshot(); if (!data) return null;
         len = data.length; return { parts: [data] };
       });
       if (!r) return;
       for (const d of disks) if (d) d.dirty = false;
       renderDisks();
-      savedMsg('Zustand gesichert (' + sizeText(len) + ', mit allen Platten) ' + r.where + '.', r);
+      savedMsg((off ? 'Laufwerke und Einstellungen' : 'Zustand') + ' gesichert (' + sizeText(len) + ', mit allen Platten) ' + r.where + '.', r);
     } catch (e) { snapError(e); }
   };
   function htmlParts(data) {
@@ -19088,9 +19552,10 @@ async function runSelfTests(romBytes, report) {
     return parts;
   }
   $('btnSnapHtml').onclick = async () => {
-    if (!powered) { msg('Die Maschine ist aus – es gibt keinen Zustand zu sichern.'); return; }
+    const off = !powered;
+    if (off && !disks.some((d) => d)) { msg('Die Maschine ist aus und kein Laufwerk ist belegt – es gibt nichts zu sichern.'); return; }
     try {
-      const r = await saveFile('next-zustand-' + stamp() + '.html', 'HTML-Seite mit NeXT-Zustand', '.html', 'text/html', async () => {
+      const r = await saveFile((off ? 'next-start-' : 'next-zustand-') + stamp() + '.html', 'HTML-Seite mit NeXT-Zustand', '.html', 'text/html', async () => {
         const data = await makeSnapshot(); if (!data) return null;
         msg('HTML-Seite wird erstellt …');
         await new Promise((res) => setTimeout(res, 0));
@@ -19099,20 +19564,29 @@ async function runSelfTests(romBytes, report) {
       if (!r) return;
       for (const d of disks) if (d) d.dirty = false;
       renderDisks();
-      savedMsg('HTML-Seite mit Zustand gesichert (' + sizeText(r.size) + ') ' + r.where + '. Beim Öffnen läuft die NeXT an derselben Stelle weiter.', r);
+      savedMsg('HTML-Seite gesichert (' + sizeText(r.size) + ') ' + r.where + (off ? '. Beim Öffnen liegen die Platten bereit, „Einschalten“ startet.' : '. Beim Öffnen läuft die NeXT an derselben Stelle weiter.'), r);
     } catch (e) { snapError(e); }
   };
   async function restore(stream, label) {
-    if (snapBusy) return;
+    if (snapBusy || unpacking) return;
     snapBusy = true;
     try {
       running = false;
       msg('Zustand wird geladen …');
       const snap = await NXSnap.read(stream, (f) => { $('msg').textContent = 'Zustand wird geladen … Platten ' + Math.round(f * 100) + ' %'; });
+      if (snap.head.off && powered) powerOff('');
       applyUiState(snap.head.ui);
       for (let i = 0; i < 7; i++) disks[i] = null;
-      for (const d of snap.disks) disks[d.target] = { name: d.name, type: d.type, dirty: d.dirty, data: d.data };
+      for (const d of snap.disks) disks[d.target] = d.packed
+        ? { name: d.name, type: d.type, dirty: false, packed: d.data, inner: NXArch.list(d.data, d.name), data: null }
+        : { name: d.name, type: d.type, dirty: d.dirty, data: d.data };
       renderDisks();
+      if (snap.head.off) {
+        m = null;
+        const p = disks.findIndex((d) => d && d.packed);
+        msg(p >= 0 ? packedHint(p) : 'Die Platten liegen bereit – „Einschalten“ startet.');
+        return;
+      }
       romBytes = snap.mem.rom.slice(0, 0x10000);
       romLabel = (snap.head.ui && snap.head.ui.romLabel) || 'aus dem Zustand';
       $('romName').textContent = romLabel;
